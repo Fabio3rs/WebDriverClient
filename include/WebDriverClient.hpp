@@ -14,6 +14,7 @@
 
 #include "CurlRAII.hpp"
 #include <chrono>
+#include <utility>
 
 // #define USE_POCO_JSON
 
@@ -104,22 +105,19 @@ chrome=129.0.6668.70)", "stacktrace": "#0 0x5dd8a5bff10a \u003Cunknown>\n#1
         capabilities["alwaysMatch"] = alwaysMatch;
         obj["capabilities"] = capabilities;
 
-        auto reqStr = jsonToString(obj);
-
-        bidi::logging::log_info(reqStr);
-
-        auto URL = webDriverUrl + "/session";
-        auto value = callUrlDriver("POST", URL, reqStr);
-        sessionId = value["sessionId"].get<std::string>();
-        return value;
+        return connect_with_payload(obj);
     }
 
     // Create a session using a pre-built payload (full capabilities object)
-    auto connect_with_payload(const json &payload) {
+    auto connect_with_payload(const json &payload) -> json {
+        if (!sessionId.empty()) {
+            throw std::logic_error("A WebDriver session is already open");
+        }
         auto reqStr = jsonToString(payload);
         bidi::logging::log_info(reqStr);
         auto URL = webDriverUrl + "/session";
-        auto value = callUrlDriver("POST", URL, reqStr);
+        auto value =
+            callUrlDriver("POST", URL, reqStr, std::chrono::seconds(60));
         sessionId = value["sessionId"].get<std::string>();
         return value;
     }
@@ -830,10 +828,13 @@ if (form.dispatchEvent(e)) { HTMLFormElement.prototype.submit.call(form); }
         return callUrlDriver("GET", webDriverUrl + path);
     }
 
-    auto quit() {
-        std::string path = "/session/" + sessionId;
-
-        return callUrlDriver("DELETE", webDriverUrl + path);
+    auto quit() -> json {
+        auto id = std::exchange(sessionId, {});
+        if (id.empty()) {
+            return {};
+        }
+        return callUrlDriver("DELETE", webDriverUrl + "/session/" + id, {},
+                             std::chrono::seconds(10));
     }
 
     auto switchToParentFrame() {
@@ -949,11 +950,10 @@ if (form.dispatchEvent(e)) { HTMLFormElement.prototype.submit.call(form); }
     }
 
     auto callUrlDriver(const std::string &verb, const std::string &url,
-                       const std::string &body = "") -> json {
-        [[maybe_unused]] auto &req = CurlRAII::instance();
-
-        auto res = body.empty() ? CurlRAII::request(verb, url)
-                                : CurlRAII::postJson(url, body);
+                       const std::string &body = "",
+                       std::chrono::milliseconds timeout = {}) -> json {
+        auto res = body.empty() ? CurlRAII::request(verb, url, {}, timeout)
+                                : CurlRAII::postJson(url, body, timeout);
 
         std::cout << "Response: " << res.buffer << '\n';
 
@@ -975,29 +975,37 @@ if (form.dispatchEvent(e)) { HTMLFormElement.prototype.submit.call(form); }
 
     WebDriver() = default;
 
-    WebDriver(const WebDriver &) = default;
-    auto operator=(const WebDriver &) -> WebDriver & = default;
+    WebDriver(const WebDriver &) = delete;
+    auto operator=(const WebDriver &) -> WebDriver & = delete;
 
-    WebDriver(WebDriver &&) = default;
-    auto operator=(WebDriver &&) -> WebDriver & = default;
+    WebDriver(WebDriver &&other) noexcept
+        : webDriverUrl(std::move(other.webDriverUrl)),
+          sessionId(std::exchange(other.sessionId, {})) {}
 
-    ~WebDriver() {
-        if (sessionId.empty()) {
-            return;
+    auto operator=(WebDriver &&other) noexcept -> WebDriver & {
+        if (this != &other) {
+            quit_noexcept();
+            webDriverUrl = std::move(other.webDriverUrl);
+            sessionId = std::exchange(other.sessionId, {});
         }
+        return *this;
+    }
 
+    ~WebDriver() noexcept { quit_noexcept(); }
+
+  private:
+    void quit_noexcept() noexcept {
         try {
-            [[maybe_unused]] auto &req = CurlRAII::instance();
-
-            auto res = CurlRAII::request("DELETE", webDriverUrl + "/session/" +
-                                                       sessionId);
-
-            std::cout << "Response: " << res.response_code << '\n';
-        } catch (const std::exception &e) {
-            std::cerr << "Error: " << e.what() << '\n';
+            quit();
+        } catch (const std::exception &error) {
+            std::cerr << "WebDriver session cleanup failed: " << error.what()
+                      << '\n';
+        } catch (...) {
+            std::cerr << "WebDriver session cleanup failed\n";
         }
     }
 
+  public:
     std::string webDriverUrl = "http://localhost:9515";
     std::string sessionId;
 };

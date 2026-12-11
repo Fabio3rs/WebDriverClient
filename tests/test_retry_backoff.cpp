@@ -200,3 +200,58 @@ TEST(RetryBackoff, OnRetryHookCalled) {
     fut.get();
     EXPECT_GT(hook_calls.load(), 0);
 }
+
+TEST(RetryBackoff, DiscardedAndPreCancelledTasksDoNotStart) {
+    net::io_context io;
+    int attempts = 0;
+    auto make_attempt = [&] {
+        ++attempts;
+        return asyncx::value_on(io.get_executor());
+    };
+
+    {
+        auto discarded =
+            bidi::retry_with_backoff<void>(make_attempt, io.get_executor());
+        EXPECT_EQ(attempts, 0);
+    }
+
+    auto stopped =
+        bidi::retry_with_backoff<void>(make_attempt, io.get_executor());
+    stopped.request_stop();
+    auto result = stopped(net::use_future);
+    io.run();
+    EXPECT_THROW(result.get(), boost::system::system_error);
+    EXPECT_EQ(attempts, 0);
+}
+
+TEST(RetryBackoff, StopCancelsBackoffTimer) {
+    net::io_context io;
+    int attempts = 0;
+    bidi::RetryPolicy policy;
+    policy.first_delay = std::chrono::hours(1);
+    policy.max_delay = policy.first_delay;
+    policy.jitter = 0.0;
+    policy.on_retry = [&](int attempt, auto delay, asyncx::EC) {
+        EXPECT_EQ(attempt, 1);
+        EXPECT_EQ(delay, policy.first_delay);
+    };
+    auto operation = bidi::retry_with_backoff<int>(
+        [&] {
+            ++attempts;
+            auto failed = Async<int>::make(io.get_executor());
+            failed.fail(net::error::make_error_code(net::error::timed_out));
+            return failed;
+        },
+        io.get_executor(), policy);
+    auto result = operation.as_boost_future();
+    io.poll();
+    EXPECT_EQ(attempts, 1);
+
+    operation.request_stop();
+    io.run_for(std::chrono::seconds(1));
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(0)),
+              std::future_status::ready);
+    EXPECT_THROW(result.get(), boost::system::system_error);
+    EXPECT_EQ(attempts, 1);
+    EXPECT_TRUE(io.stopped());
+}

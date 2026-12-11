@@ -12,11 +12,52 @@
 
 #include "bidi/commands.hpp" // for local_value_* primitives
 #include <boost/json.hpp>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
 
 namespace bidi::script {
+
+namespace detail {
+
+inline auto encode_local_value(const boost::json::value &value)
+    -> boost::json::object {
+    using boost::json::kind;
+    switch (value.kind()) {
+    case kind::null:
+        return commands::local_value_null();
+    case kind::bool_:
+        return commands::local_value_boolean(value.as_bool());
+    case kind::string:
+        return {{"type", "string"}, {"value", value}};
+    case kind::int64:
+    case kind::uint64:
+        return {{"type", "number"}, {"value", value}};
+    case kind::double_:
+        return commands::local_value_number(value.as_double());
+    case kind::array: {
+        boost::json::array items;
+        items.reserve(value.as_array().size());
+        for (const auto &item : value.as_array()) {
+            items.emplace_back(encode_local_value(item));
+        }
+        return {{"type", "array"}, {"value", std::move(items)}};
+    }
+    case kind::object: {
+        boost::json::array properties;
+        properties.reserve(value.as_object().size());
+        for (const auto &property : value.as_object()) {
+            properties.emplace_back(boost::json::array{
+                property.key(), encode_local_value(property.value())});
+        }
+        return {{"type", "object"}, {"value", std::move(properties)}};
+    }
+    }
+    throw std::invalid_argument("Unsupported JSON value for script argument");
+}
+
+} // namespace detail
 
 /**
  * @brief Maps C++ type to JavaScript type name
@@ -92,7 +133,8 @@ inline auto make_arg_json(const char *str) -> boost::json::object {
     return bidi::commands::local_value_string(str);
 }
 
-// Already a LocalValue object
+// Already encoded as a BiDi argument. Use boost::json::value for a plain
+// JSON object that needs to be encoded as a JavaScript object.
 inline auto make_arg_json(const boost::json::object &obj)
     -> boost::json::object {
     return obj;
@@ -100,20 +142,13 @@ inline auto make_arg_json(const boost::json::object &obj)
 
 // Fallback for boost::json serializable types
 template <typename T>
-inline auto make_arg_json(T &&value)
-    -> std::enable_if_t<!(std::is_integral_v<std::decay_t<T>> &&
-                          !std::is_same_v<std::decay_t<T>, bool>),
-                        boost::json::object> {
-    try {
-        auto val = boost::json::value_from(std::forward<T>(value));
-        if (val.is_object()) {
-            return val.as_object();
-        }
-        return boost::json::object{{"type", js_typename_for<std::decay_t<T>>()},
-                                   {"value", std::move(val)}};
-    } catch (...) {
-        return boost::json::object{{"type", "object"}};
-    }
+inline auto make_arg_json(T &&value) -> std::enable_if_t<
+    !(std::is_integral_v<std::decay_t<T>> &&
+      !std::is_same_v<std::decay_t<T>, bool>) &&
+        !std::is_same_v<std::decay_t<T>, boost::json::object>,
+    boost::json::object> {
+    return detail::encode_local_value(
+        boost::json::value_from(std::forward<T>(value)));
 }
 
 /**

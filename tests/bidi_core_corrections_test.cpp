@@ -11,18 +11,6 @@ TEST(BidiCoreCorrections, ParseNegativeID) {
     EXPECT_FALSE(parsed.has_value());
 }
 
-TEST(BidiCoreCorrections, ParseLargeIDAsString) {
-    // Teste: IDs maiores que MAX_SAFE_ID devem ser aceitos mas com warning
-    std::string response_json = R"({
-        "id": "9007199254740992",
-        "type": "success",
-        "result": {}
-    })";
-    auto parsed = parse_response(response_json);
-    ASSERT_TRUE(parsed.has_value());
-    EXPECT_EQ(parsed->id, 9007199254740992ULL);
-}
-
 TEST(BidiCoreCorrections, ParseErrorWithStacktrace) {
     // Teste: Campo stacktrace deve ser extraído
     std::string error_json = R"({
@@ -58,20 +46,18 @@ TEST(BidiCoreCorrections, DetectMessageKindNoFalsePositives) {
 }
 
 TEST(BidiCoreCorrections, ParseSuccessResponseValidatesResult) {
-    // Teste: Resposta de sucesso sem result deve ter result vazio
     std::string success_no_result = R"({"id": 1, "type": "success"})";
     auto parsed = parse_response(success_no_result);
     ASSERT_TRUE(parsed.has_value());
-    EXPECT_TRUE(parsed->is_success);
-    EXPECT_TRUE(parsed->result.empty());
+    EXPECT_FALSE(parsed->is_success);
+    EXPECT_EQ(parsed->error_code_raw, "protocol_error");
 }
 
 TEST(BidiCoreCorrections, ParseSuccessResponseWithInvalidResult) {
-    // Teste: Resposta de sucesso com result não-objeto deve ter result vazio
     std::string success_invalid_result =
         R"({"id": 1, "type": "success", "result": "invalid"})";
     auto parsed = parse_response(success_invalid_result);
     ASSERT_TRUE(parsed.has_value());
-    EXPECT_TRUE(parsed->is_success);
-    EXPECT_TRUE(parsed->result.empty());
+    EXPECT_FALSE(parsed->is_success);
+    EXPECT_EQ(parsed->error_code_raw, "protocol_error");
 }

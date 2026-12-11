@@ -1,3 +1,16 @@
+# WebDriverClient — Repository Guidelines
+
+## Project purpose and scope
+
+WebDriverClient is an open-source C++20/23 library for
+browser automation and automated testing of web
+applications. Its public repository is
+https://github.com/Fabio3rs/WebDriverClient.
+
+The project implements client-side browser control
+using the W3C WebDriver Classic and WebDriver BiDi
+protocols.
+
 # Repository Guidelines
 
 ## Before changing code

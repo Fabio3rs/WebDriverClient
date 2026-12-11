@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.22)
 project(webdriverclientcpp
     VERSION 1.0.0
     DESCRIPTION "WebDriver Client Library for C++"
@@ -26,6 +26,8 @@ endif()
 option(WEBDRIVER_BUILD_EXAMPLES "Build example executables" ${WEBDRIVER_STANDALONE_BUILD})
 option(WEBDRIVER_BUILD_TESTS "Build and run tests" ${WEBDRIVER_STANDALONE_BUILD})
 option(WEBDRIVER_ENABLE_SANITIZERS "Enable sanitizers in debug builds" ${WEBDRIVER_STANDALONE_BUILD})
+set(WEBDRIVER_SANITIZERS "address,undefined,leak" CACHE STRING
+    "Comma-separated sanitizers for Debug builds (use thread separately)")
 option(WEBDRIVER_ENABLE_WARNINGS_AS_ERRORS "Treat warnings as errors" ${WEBDRIVER_STANDALONE_BUILD})
 option(WEBDRIVER_STRIP_LOG_LOCATION "Strip source location from logs" OFF)
 
@@ -60,6 +62,7 @@ endif()
 # =============================================================================
 set(WEBDRIVER_REQUIRED_LIBS)
 set(WEBDRIVER_OPTIONAL_LIBS)
+set(WEBDRIVER_BOOST_COMPONENTS system thread json url)
 
 # Conan setup (optional)
 if(WEBDRIVER_USE_CONAN)
@@ -105,16 +108,14 @@ if(NOT WEBDRIVER_USE_CONAN)
             cmake_policy(SET CMP0167 NEW)
         endif()
 
-        # Request json component as well for Boost.JSON linking when available
-        find_package(Boost COMPONENTS system thread json QUIET)
+        find_package(Boost COMPONENTS ${WEBDRIVER_BOOST_COMPONENTS} QUIET)
         if(Boost_FOUND)
-            list(APPEND WEBDRIVER_OPTIONAL_LIBS Boost::system Boost::thread)
-            if(TARGET Boost::json)
-                list(APPEND WEBDRIVER_OPTIONAL_LIBS Boost::json)
-            endif()
+            list(APPEND WEBDRIVER_OPTIONAL_LIBS
+                Boost::system Boost::thread Boost::json Boost::url)
             # Try to find coroutine component (C++20 feature)
             find_package(Boost COMPONENTS coroutine QUIET)
             if(TARGET Boost::coroutine)
+                list(APPEND WEBDRIVER_BOOST_COMPONENTS coroutine)
                 list(APPEND WEBDRIVER_OPTIONAL_LIBS Boost::coroutine)
             endif()
             set(WEBDRIVER_BOOST_AVAILABLE ON)
@@ -238,17 +239,13 @@ function(configure_sanitizers target_name)
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
             target_compile_options(${target_name} PRIVATE
                 -fno-omit-frame-pointer
-                -fsanitize=address
-                -fsanitize=undefined
-                -fsanitize=leak
+                "-fsanitize=${WEBDRIVER_SANITIZERS}"
                 -g
             )
 
             target_link_options(${target_name} PRIVATE
                 -fno-omit-frame-pointer
-                -fsanitize=address
-                -fsanitize=undefined
-                -fsanitize=leak
+                "-fsanitize=${WEBDRIVER_SANITIZERS}"
             )
         endif()
     endif()
@@ -403,13 +400,8 @@ endif()
 if(WEBDRIVER_BUILD_TESTS)
     include(CTest)
     enable_testing()
-    find_package(GTest QUIET)
-
-    if(GTest_FOUND)
-        add_subdirectory(tests)
-    else()
-        message(STATUS "GTest not found - tests disabled")
-    endif()
+    find_package(GTest REQUIRED)
+    add_subdirectory(tests)
 endif()
 
 # =============================================================================

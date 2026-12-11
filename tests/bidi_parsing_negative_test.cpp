@@ -29,17 +29,17 @@ TEST(BidiParsingNegative, ParseResponseInvalidCases) {
     EXPECT_FALSE(parse_response("{\"id\":1,\"result\":{}}"));
     // Unknown type
     EXPECT_FALSE(parse_response("{\"id\":1,\"type\":\"weird\"}"));
-    // Error without error/message (allowed but we check fields empty)
+    // Missing required error fields preserve the numeric correlation ID.
     auto err = parse_response(R"({"id":2,"type":"error"})");
     ASSERT_TRUE(err.has_value());
     EXPECT_FALSE(err->is_success);
-    EXPECT_TRUE(err->error_code_raw.empty());
-    EXPECT_TRUE(err->error_message.empty());
-    // Success without result (allowed: result defaults empty)
+    EXPECT_EQ(err->error_code_raw, "protocol_error");
+    EXPECT_EQ(err->id, 2U);
+    // A missing result cannot complete a command successfully.
     auto ok = parse_response(R"({"id":3,"type":"success"})");
     ASSERT_TRUE(ok.has_value());
-    EXPECT_TRUE(ok->is_success);
-    EXPECT_TRUE(ok->result.empty());
+    EXPECT_FALSE(ok->is_success);
+    EXPECT_EQ(ok->error_code_raw, "protocol_error");
 }
 
 TEST(BidiParsingNegative, ParseEventInvalidCases) {
@@ -49,4 +49,6 @@ TEST(BidiParsingNegative, ParseEventInvalidCases) {
     EXPECT_FALSE(parse_event("{\"type\":\"success\",\"method\":\"x\"}"));
     // Missing method
     EXPECT_FALSE(parse_event("{\"type\":\"event\"}"));
+    EXPECT_FALSE(parse_event(R"({"type":"event","method":"x"})"));
+    EXPECT_FALSE(parse_event(R"({"type":"event","method":"x","params":[]})"));
 }

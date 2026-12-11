@@ -205,7 +205,8 @@ class TestHttpServer {
 
         port_ = ntohs(bound.sin_port);
         running_.store(true);
-        accept_thread_ = std::thread(&TestHttpServer::accept_loop, this);
+        accept_thread_ =
+            std::thread(&TestHttpServer::accept_loop, this, listen_fd_);
 
         return port_;
     }
@@ -289,12 +290,12 @@ class TestHttpServer {
     }
 
   private:
-    void accept_loop() {
+    void accept_loop(int listen_fd) {
         while (running_.load()) {
             sockaddr_in client_addr{};
             socklen_t client_len = sizeof(client_addr);
             int client_fd =
-                accept(listen_fd_, reinterpret_cast<sockaddr *>(&client_addr),
+                accept(listen_fd, reinterpret_cast<sockaddr *>(&client_addr),
                        &client_len);
             if (client_fd < 0) {
                 if (!running_.load()) {

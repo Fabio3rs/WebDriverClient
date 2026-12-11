@@ -168,9 +168,9 @@ TEST_F(BiDiClientScriptTest, CallFunctionWithWrapper) {
     )js",
                                     context_id_));
 
-    auto fun = bidi::script::make_function_caller<int, int, int>(
-        bidi_client_, context_id_, "add");
-    auto result = run_task(fun(2, 3));
+    auto operation = bidi::script::make_function_caller<int, int, int>(
+        bidi_client_, context_id_, "add")(2, 3);
+    auto result = run_task(std::move(operation));
     ASSERT_EQ(result, 5);
 }
 

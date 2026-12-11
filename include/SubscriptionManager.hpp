@@ -21,7 +21,7 @@ namespace bidi::ws {
 namespace detail {
 struct subscription_entry {
     std::string topic;
-    std::function<void(std::string_view)> callback;
+    std::shared_ptr<std::function<void(std::string_view)>> callback;
 };
 
 struct subscription_state {
@@ -39,9 +39,8 @@ class SubscriptionHandle {
     SubscriptionHandle() = default;
     SubscriptionHandle(std::shared_ptr<detail::subscription_state> state,
                        std::uint64_t id) noexcept;
-    SubscriptionHandle(SubscriptionHandle &&) noexcept = default;
-    auto operator=(SubscriptionHandle &&) noexcept
-        -> SubscriptionHandle & = default;
+    SubscriptionHandle(SubscriptionHandle &&other) noexcept;
+    auto operator=(SubscriptionHandle &&other) noexcept -> SubscriptionHandle &;
     ~SubscriptionHandle();
 
     void cancel() noexcept;
@@ -80,6 +79,20 @@ inline SubscriptionHandle::SubscriptionHandle(
     std::shared_ptr<detail::subscription_state> state,
     std::uint64_t id) noexcept
     : state_(std::move(state)), id_(id) {}
+
+inline SubscriptionHandle::SubscriptionHandle(
+    SubscriptionHandle &&other) noexcept
+    : state_(std::move(other.state_)), id_(std::exchange(other.id_, 0)) {}
+
+inline auto SubscriptionHandle::operator=(SubscriptionHandle &&other) noexcept
+    -> SubscriptionHandle & {
+    if (this != &other) {
+        cancel();
+        state_ = std::move(other.state_);
+        id_ = std::exchange(other.id_, 0);
+    }
+    return *this;
+}
 
 inline SubscriptionHandle::~SubscriptionHandle() { cancel(); }
 
@@ -121,7 +134,8 @@ inline auto SubscriptionManager::subscribe(topic_t topic, callback_t cb)
     auto &state = *state_;
     const auto id = state.next_id++;
     state.callbacks.emplace(
-        id, detail::subscription_entry{std::move(topic), std::move(cb)});
+        id, detail::subscription_entry{
+                std::move(topic), std::make_shared<callback_t>(std::move(cb))});
     return SubscriptionHandle{state_, id};
 }
 
@@ -129,11 +143,12 @@ inline void SubscriptionManager::dispatch(std::string_view topic,
                                           std::string_view payload) {
     BOOST_ASSERT(state_);
     auto state = state_;
+    auto strand = state->strand;
     auto topic_copy = std::string(topic);
     auto payload_copy = std::string(payload);
     boost::asio::dispatch(
-        state->strand, [state = std::move(state), topic = std::move(topic_copy),
-                        payload = std::move(payload_copy)]() mutable {
+        strand, [state = std::move(state), topic = std::move(topic_copy),
+                 payload = std::move(payload_copy)]() mutable {
             std::vector<std::uint64_t> matching_ids;
             matching_ids.reserve(state->callbacks.size());
             for (const auto &[id, entry] : state->callbacks) {
@@ -146,7 +161,8 @@ inline void SubscriptionManager::dispatch(std::string_view topic,
             for (auto id : matching_ids) {
                 auto it = state->callbacks.find(id);
                 if (it != state->callbacks.end()) [[likely]] {
-                    it->second.callback(payload_view);
+                    auto callback = it->second.callback;
+                    (*callback)(payload_view);
                 }
             }
         });

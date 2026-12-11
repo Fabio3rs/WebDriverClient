@@ -19,12 +19,15 @@
 #include "bidi/core.hpp"
 #include "bidi/types/network.hpp"
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <source_location>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace bidi {
@@ -169,7 +172,7 @@ struct NetworkInterceptConfig {
     std::optional<std::vector<std::string>> contexts;
     std::optional<std::vector<types::network::UrlPattern>> url_patterns;
 
-    // Custom callbacks (only used when policy == Custom)
+    // Optional callbacks override the policy when they supply a resolution.
     std::optional<BeforeRequestCallback> before_request_handler;
     std::optional<ResponseStartedCallback> response_started_handler;
     std::optional<AuthRequiredCallback> auth_required_handler;
@@ -245,7 +248,7 @@ struct NetworkInterceptConfig {
  * responses according to policy, and cleans up on destruction.
  *
  * Guidelines compliance:
- * - C.21: Move-only semantics (prevents subscription duplication)
+ * - The handler stays at a stable address while subscriptions reference it.
  * - C.31: noexcept destructor (RAII cleanup)
  * - C.45: Factory method for async construction
  * - F.15: Return values over out-parameters
@@ -262,7 +265,8 @@ struct NetworkInterceptConfig {
  *
  * @see https://w3c.github.io/webdriver-bidi/#command-network-addIntercept
  */
-class NetworkInterceptHandler {
+class NetworkInterceptHandler
+    : public std::enable_shared_from_this<NetworkInterceptHandler> {
   public:
     /**
      * @brief Factory: Create and initialize intercept handler
@@ -270,7 +274,7 @@ class NetworkInterceptHandler {
      * @param client BiDi client instance
      * @param config Intercept configuration with policy
      * @param loc Source location for debugging (auto-captured)
-     * @return Task resolving to handler instance
+     * @return Lazy task resolving to the installed handler
      */
     [[nodiscard]] static auto
     create(std::shared_ptr<Client> client, NetworkInterceptConfig config,
@@ -280,7 +284,7 @@ class NetworkInterceptHandler {
     /**
      * @brief Explicit asynchronous cleanup hook
      *
-     * Removes the network intercept and surfaces any failures to the caller.
+     * Starts when the task is consumed and surfaces any cleanup failures.
      * Callers should co_await this before letting the handler go out of scope
      * to guarantee deterministic teardown.
      */
@@ -295,22 +299,12 @@ class NetworkInterceptHandler {
      */
     ~NetworkInterceptHandler() noexcept;
 
-    // C.21: Move-only semantics
-    NetworkInterceptHandler(NetworkInterceptHandler &&other) noexcept;
-    auto operator=(NetworkInterceptHandler &&other) noexcept
-        -> NetworkInterceptHandler &;
     NetworkInterceptHandler(const NetworkInterceptHandler &) = delete;
     auto operator=(const NetworkInterceptHandler &)
         -> NetworkInterceptHandler & = delete;
 
-    /**
-     * @brief Update policy at runtime
-     *
-     * @param new_config New configuration to apply
-     */
-    void set_config(NetworkInterceptConfig new_config) {
-        config_ = std::move(new_config);
-    }
+    // Replace the policy and callbacks for subsequent events.
+    void set_config(NetworkInterceptConfig new_config);
 
     /**
      * @brief Check if handler is active
@@ -318,7 +312,8 @@ class NetworkInterceptHandler {
      * @return true if intercept is registered and subscriptions active
      */
     [[nodiscard]] auto is_active() const noexcept -> bool {
-        return !intercept_id_.empty();
+        return !intercept_id_.empty() &&
+               !cleanup_succeeded_.load(std::memory_order_acquire);
     }
 
     /**
@@ -327,7 +322,8 @@ class NetworkInterceptHandler {
      * @return Intercept identifier from network.addIntercept
      */
     [[nodiscard]] auto intercept_id() const noexcept -> const std::string & {
-        return intercept_id_;
+        static const std::string removed;
+        return is_active() ? intercept_id_ : removed;
     }
 
     // Event handlers (called by helper functions during event processing)
@@ -341,23 +337,99 @@ class NetworkInterceptHandler {
   private:
     // Private constructor - use factory method
     explicit NetworkInterceptHandler(std::shared_ptr<Client> client,
-                                     NetworkInterceptConfig config,
-                                     types::network::InterceptId intercept_id)
-        : client_(std::move(client)), config_(std::move(config)),
-          intercept_id_(std::move(intercept_id)) {}
+                                     NetworkInterceptConfig config)
+        : client_(std::move(client)),
+          config_(std::make_shared<const NetworkInterceptConfig>(
+              std::move(config))) {}
 
-    std::shared_ptr<Client> client_;
-    NetworkInterceptConfig config_;
+    static auto
+    initialize(std::shared_ptr<Client> client, NetworkInterceptConfig config,
+               Task<std::shared_ptr<NetworkInterceptHandler>> result,
+               std::source_location loc) -> boost::asio::awaitable<void>;
+    void start_cleanup(Task<void> result, std::source_location loc);
+
+    [[nodiscard]] auto
+    matches_request(const types::network::BaseParameters &request,
+                    const NetworkInterceptConfig &config) const -> bool;
+    using RequestKey = std::tuple<types::network::RequestId, std::uint64_t,
+                                  types::network::InterceptPhase>;
+    template <class Params>
+    using InterceptResolver = void (NetworkInterceptHandler::*)(
+        const Params &, const RequestKey &, const NetworkInterceptConfig &);
+    template <class Params>
+    auto make_event_callback(types::network::InterceptPhase phase,
+                             InterceptResolver<Params> resolve)
+        -> std::function<void(const boost::json::object &)>;
+    struct MalformedEvent {
+        types::network::BaseParameters base;
+        std::exception_ptr failure;
+    };
+    void resolve_malformed_event(const MalformedEvent &event,
+                                 const RequestKey &,
+                                 const NetworkInterceptConfig &);
+    template <class Params>
+    void dispatch_intercept(const Params &params,
+                            types::network::InterceptPhase phase,
+                            InterceptResolver<Params> resolve);
+    template <class Params>
+    void process_intercept(const Params &params,
+                           types::network::InterceptPhase phase,
+                           InterceptResolver<Params> resolve,
+                           std::chrono::steady_clock::time_point deadline,
+                           bool cancelled_install);
+    void resolve_before_request(
+        const types::network::BeforeRequestSentParameters &params,
+        const RequestKey &key, const NetworkInterceptConfig &config);
+    void resolve_response_started(
+        const types::network::ResponseStartedParameters &params,
+        const RequestKey &key, const NetworkInterceptConfig &config);
+    void
+    resolve_auth_required(const types::network::AuthRequiredParameters &params,
+                          const RequestKey &key,
+                          const NetworkInterceptConfig &config);
+    struct Resolution {
+        boost::asio::steady_timer deadline;
+        std::optional<Task<void>> attempt;
+        std::uint64_t generation;
+    };
+
+    auto track_request(const RequestKey &request,
+                       std::chrono::steady_clock::time_point deadline)
+        -> std::optional<std::uint64_t>;
+    template <class MakeTask>
+    void monitor_resolution(const RequestKey &request, MakeTask make_task);
+    template <class Params>
+    void
+    send_resolution(const RequestKey &request, std::string_view method,
+                    const Params &params,
+                    std::source_location loc = std::source_location::current());
+    void finish_resolution(const RequestKey &request,
+                           std::exception_ptr failure,
+                           std::optional<std::uint64_t> generation = {});
+    void release_request(const RequestKey &request);
+    auto remove_intercept(const std::source_location &loc) -> Task<void>;
+    void remember_failure(std::exception_ptr failure);
+    void advance_cleanup();
+
+    const std::shared_ptr<Client> client_;
+    std::shared_ptr<const NetworkInterceptConfig> config_;
     types::network::InterceptId intercept_id_;
+    bool installing_ = false;
+    std::vector<std::move_only_function<void(NetworkInterceptHandler &, bool)>>
+        pending_install_events_;
+    std::vector<Task<void>> cleanup_waiters_;
+    std::map<RequestKey, Resolution> resolutions_;
+    // A true value identifies a release that must finish before removal.
+    std::map<RequestKey, bool> releasing_;
+    std::size_t releases_before_removal_ = 0;
+    std::optional<std::source_location> pending_removal_;
+    std::optional<std::exception_ptr> cleanup_removal_;
+    std::uint64_t next_resolution_ = 1;
+    std::exception_ptr resolution_failure_;
 
-    // RAII subscriptions for event handlers
-    // When handler is destroyed, subscriptions are automatically cleaned up
-    std::shared_ptr<bidi::core::BiDiSession::Subscription> before_request_sub_;
-    std::shared_ptr<bidi::core::BiDiSession::Subscription>
-        response_started_sub_;
-    std::shared_ptr<bidi::core::BiDiSession::Subscription> auth_required_sub_;
+    std::vector<std::shared_ptr<core::BiDiSession::Subscription>>
+        subscriptions_;
 
-    std::atomic<bool> cleanup_started_{false};
     std::atomic<bool> cleanup_succeeded_{false};
 };
 

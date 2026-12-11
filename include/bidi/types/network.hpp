@@ -926,23 +926,34 @@ tag_invoke(value_to_tag<bidi::types::network::RequestData> /*unused*/,
     data.headers =
         value_to<std::vector<bidi::types::network::Header>>(obj.at("headers"));
 
-    if (obj.contains("bodySize")) {
-        data.body_size = value_to<std::uint64_t>(obj.at("bodySize"));
+    if (const auto *size = obj.if_contains("bodySize");
+        size && !size->is_null()) {
+        data.body_size = value_to<std::uint64_t>(*size);
     }
 
     return data;
 }
 
-// ResponseData deserialization
-inline auto
-tag_invoke(value_to_tag<bidi::types::network::ResponseData> /*unused*/,
-           const value &jv) -> bidi::types::network::ResponseData {
+inline auto tag_invoke(value_to_tag<bidi::types::network::AuthChallenge>,
+                       const value &jv) -> bidi::types::network::AuthChallenge {
+    const auto &obj = jv.as_object();
+    return {.scheme = value_to<std::string>(obj.at("scheme")),
+            .realm = value_to<std::string>(obj.at("realm"))};
+}
+
+inline auto decode_network_response(const value &jv, bool allow_unknown_status)
+    -> bidi::types::network::ResponseData {
     const auto &obj = jv.as_object();
     bidi::types::network::ResponseData data;
 
     data.url = value_to<std::string>(obj.at("url"));
     data.protocol = value_to<std::string>(obj.at("protocol"));
-    data.status = value_to<std::uint64_t>(obj.at("status"));
+    const auto &status = obj.at("status");
+    // Chrome can report -1 while the authentication response is pending.
+    if (!allow_unknown_status || !status.is_int64() ||
+        status.as_int64() != -1) {
+        data.status = value_to<std::uint64_t>(status);
+    }
     data.status_text = value_to<std::string>(obj.at("statusText"));
     data.from_cache = value_to<bool>(obj.at("fromCache"));
     data.headers =
@@ -950,17 +961,29 @@ tag_invoke(value_to_tag<bidi::types::network::ResponseData> /*unused*/,
     data.mime_type = value_to<std::string>(obj.at("mimeType"));
     data.bytes_received = value_to<std::uint64_t>(obj.at("bytesReceived"));
 
-    if (obj.contains("headersSize")) {
-        data.headers_size = value_to<std::uint64_t>(obj.at("headersSize"));
+    if (const auto *size = obj.if_contains("headersSize");
+        size && !size->is_null()) {
+        data.headers_size = value_to<std::uint64_t>(*size);
     }
-    if (obj.contains("bodySize")) {
-        data.body_size = value_to<std::uint64_t>(obj.at("bodySize"));
+    if (const auto *size = obj.if_contains("bodySize");
+        size && !size->is_null()) {
+        data.body_size = value_to<std::uint64_t>(*size);
     }
 
     const auto &content_obj = obj.at("content").as_object();
     data.content.size = value_to<std::uint64_t>(content_obj.at("size"));
+    if (const auto *challenges = obj.if_contains("authChallenges")) {
+        data.auth_challenges =
+            value_to<std::vector<bidi::types::network::AuthChallenge>>(
+                *challenges);
+    }
 
     return data;
+}
+
+inline auto tag_invoke(value_to_tag<bidi::types::network::ResponseData>,
+                       const value &jv) -> bidi::types::network::ResponseData {
+    return decode_network_response(jv, false);
 }
 
 // BeforeRequestSentParameters deserialization
@@ -1026,8 +1049,7 @@ inline auto tag_invoke(
     params.base = value_to<bidi::types::network::BaseParameters>(jv);
 
     if (obj.contains("response")) {
-        params.response =
-            value_to<bidi::types::network::ResponseData>(obj.at("response"));
+        params.response = decode_network_response(obj.at("response"), true);
     }
 
     return params;

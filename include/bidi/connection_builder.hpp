@@ -1,7 +1,9 @@
 #pragma once
 #include "bidi/client.hpp"
 #include "bidi/guards.hpp"
+#include <algorithm>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -9,15 +11,15 @@ namespace bidi {
 
 class ConnectionBuilder {
   public:
-    [[nodiscard]] static auto
-    to(std::string_view webdriver_url) -> ConnectionBuilder {
+    [[nodiscard]] static auto to(std::string_view webdriver_url)
+        -> ConnectionBuilder {
         ConnectionBuilder builder;
         builder.webdriver_url_ = std::string(webdriver_url);
         return builder;
     }
 
-    [[nodiscard]] auto
-    with_capabilities(WebDriver::json caps) const -> ConnectionBuilder {
+    [[nodiscard]] auto with_capabilities(WebDriver::json caps) const
+        -> ConnectionBuilder {
         ConnectionBuilder out = *this;
         out.capabilities_ = std::move(caps);
         return out;
@@ -40,7 +42,7 @@ class ConnectionBuilder {
 
     [[nodiscard]] auto headless() const -> ConnectionBuilder {
         ConnectionBuilder out = *this;
-        out.browser_args_.emplace_back("--headless");
+        out.headless_ = true;
         return out;
     }
 
@@ -50,8 +52,9 @@ class ConnectionBuilder {
         return out;
     }
 
-    [[nodiscard]] auto
-    with_args(std::vector<std::string> args) const -> ConnectionBuilder {
+    // Replace the explicit browser arguments and keep the headless setting.
+    [[nodiscard]] auto with_args(std::vector<std::string> args) const
+        -> ConnectionBuilder {
         ConnectionBuilder out = *this;
         out.browser_args_ = std::move(args);
         return out;
@@ -65,11 +68,12 @@ class ConnectionBuilder {
         for (const auto &arg : browser_args_) {
             args.push_back(arg);
         }
+        if (headless_ && std::ranges::none_of(browser_args_, is_headless_arg)) {
+            args.push_back("--headless");
+        }
 
         if (existing_websocket_.has_value()) {
-            // If existing websocket URL provided, use dummy SessionGuard
-            auto dummy_guard = std::make_shared<SessionGuard>(webdriver_url_);
-            return {*existing_websocket_, dummy_guard};
+            return {*existing_websocket_, {}};
         }
 
         auto session_guard = std::make_shared<SessionGuard>(webdriver_url_);
@@ -86,54 +90,30 @@ class ConnectionBuilder {
         return {*ws, session_guard};
     }
 
+    // Start the HTTP and WebSocket handshakes on first consumption.
+    // The caller keeps the io_context alive through connection and shutdown.
     [[nodiscard]] auto
-    connect(boost::asio::io_context &ioc) && -> Task<Client::Ptr> {
-        // Perform the two-phase connect: SessionGuard HTTP handshake then
-        // BiDi websocket Client::connect. Return Task<Client::Ptr> so the
-        // caller can co_await it (note: still lazy; caller must call ()()).
-        // If user provided full capabilities, use it directly
-        WebDriver::json args = WebDriver::json::array();
-        for (const auto &arg : browser_args_) {
-            args.push_back(arg);
-        }
-
-        // Create shared SessionGuard so we can extend its lifetime by
-        // capturing it inside the returned Async chain. This guarantees the
-        // underlying WebDriver session is not quit while the BiDi client
-        // is being established.
-        // If an existing websocket url was provided, skip HTTP session creation
-        if (existing_websocket_.has_value()) {
-            return bidi::Client::connect(ioc, *existing_websocket_);
-        }
-
-        auto session_guard = std::make_shared<SessionGuard>(webdriver_url_);
-        std::expected<std::string, std::string> ws;
-        if (capabilities_.has_value()) {
-            ws = session_guard->connect_with_payload(*capabilities_);
-        } else {
-            ws = session_guard->connect(args, browser_type_, true);
-        }
-        if (!ws) {
-            // Create a failed Task
-            auto task = Task<Client::Ptr>::make(ioc.get_executor());
-            task.fail(std::make_exception_ptr(
-                std::runtime_error("Session connect failed: " + ws.error())));
-            return task;
-        }
-
-        // Capture session in the map continuation to keep it alive until the
-        // Client::connect completes and the returned Client is materialized.
-        return bidi::Client::connect(ioc, *ws).map(
-            [session_keep = std::move(session_guard)](Client::Ptr client_ptr) {
-                (void)session_keep; // keep session alive
-                return client_ptr;
-            });
-    }
+    connect(boost::asio::io_context &ioc) && -> Task<Client::Ptr>;
 
   private:
+    static auto is_headless_arg(std::string_view argument) -> bool {
+        constexpr std::string_view whitespace = " \t\n\r\f\v";
+        const auto first = argument.find_first_not_of(whitespace);
+        if (first == std::string_view::npos) {
+            return false;
+        }
+        argument = argument.substr(
+            first, argument.find_last_not_of(whitespace) - first + 1);
+        if (argument.starts_with("--")) {
+            argument.remove_prefix(2);
+        }
+        return argument.substr(0, argument.find('=')) == "headless";
+    }
+
     std::string webdriver_url_{"http://localhost:9515"};
     std::vector<std::string> browser_args_;
     std::string browser_type_{"chrome"};
+    bool headless_{false};
     std::optional<WebDriver::json> capabilities_;
     std::optional<std::string> existing_websocket_;
     std::optional<std::string> existing_session_id_;

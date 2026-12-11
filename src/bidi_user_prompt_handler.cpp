@@ -4,7 +4,7 @@
 #include "bidi/logging.hpp"
 #include "bidi/user_prompt_handler.hpp"
 #include "bidi_methods.hpp"
-#include <boost/asio/awaitable.hpp>
+#include <atomic>
 #include <boost/json.hpp>
 #include <format>
 #include <stdexcept>
@@ -126,130 +126,57 @@ auto from_json_prompt_closed(const boost::json::object &obj)
 // ======================== UserPromptHandler Implementation
 // ========================
 
-/**
- * @brief Private constructor for UserPromptHandler
- *
- * Constructs handler with client, config, and subscription.
- * C.45: Use factory method (create) for public construction.
- *
- * @param client Shared pointer to Client (must outlive handler)
- * @param config Policy configuration
- * @param subscription RAII subscription handle (type-erased)
- */
-UserPromptHandler::UserPromptHandler(std::shared_ptr<Client> client,
-                                     UserPromptHandlerConfig config,
-                                     Client::Subscription subscription)
-    : client_(std::move(client)), config_(std::move(config)),
-      subscription_(std::move(subscription)) {}
+struct UserPromptHandler::State {
+    State(std::shared_ptr<Client> client, UserPromptHandlerConfig config)
+        : client(std::move(client)),
+          config(std::make_shared<const UserPromptHandlerConfig>(
+              std::move(config))) {}
 
-/**
- * @brief Factory method to create UserPromptHandler with async subscription
- *
- * TODO: Full implementation requires:
- * - Event ID constants in bidi/ids.hpp or bidi_methods.hpp
- * - Proper asyncx integration for lazy Task creation
- * - Complete Client::subscribe implementation
- *
- * This is a simplified placeholder that compiles.
- *
- * @param client Shared pointer to Client
- * @param config Policy configuration (default: accept_all)
- * @return asyncx::Async<UserPromptHandler> Lazy task that creates handler when
- * materialized
- */
+    void handle_prompt(
+        const types::browsing_context::UserPromptOpenedParameters &params);
+
+    const std::shared_ptr<Client> client;
+    std::atomic<std::shared_ptr<const UserPromptHandlerConfig>> config;
+};
+
+UserPromptHandler::UserPromptHandler(std::shared_ptr<Client> client,
+                                     UserPromptHandlerConfig config)
+    : state_(std::make_shared<State>(std::move(client), std::move(config))) {}
+
 auto UserPromptHandler::create(std::shared_ptr<Client> client,
                                UserPromptHandlerConfig config)
     -> Task<std::shared_ptr<UserPromptHandler>> {
-    // Events to subscribe (use constants from bidi::ids::events)
-    std::vector<std::string> events{
-        std::string(bidi::ids::events::bc_userPromptOpened),
-        std::string(bidi::ids::events::bc_userPromptClosed)};
+    auto handler = std::shared_ptr<UserPromptHandler>(
+        new UserPromptHandler(std::move(client), std::move(config)));
+    const auto weak = std::weak_ptr(handler->state_);
 
-    auto result =
-        Task<std::shared_ptr<UserPromptHandler>>::make(client->get_executor());
-
-    // Chain: subscribe → create handler → register opened → register closed
-    client->subscribe(events).finally(
-        [client, config,
-         result](std::optional<Client::Subscription> sub_opt,
-                 const std::optional<boost::system::error_code> &ec,
-                 const std::exception_ptr &eptr) mutable {
-            // Handle subscription errors
-            if (eptr) {
-                result.fail(eptr);
-                return;
-            }
-            if (ec && *ec) {
-                result.fail(std::make_exception_ptr(std::system_error(*ec)));
-                return;
-            }
-            if (!sub_opt) {
-                result.fail(std::make_exception_ptr(
-                    std::runtime_error("subscribe returned no subscription")));
-                return;
-            }
-
-            // Create handler with subscription (move-only type)
-            auto handler_ptr = std::shared_ptr<UserPromptHandler>(
-                new UserPromptHandler(client, config, std::move(*sub_opt)));
-            auto weak_handler = std::weak_ptr<UserPromptHandler>(handler_ptr);
-
-            // Register userPromptOpened handler (required) →  register closed
-            // handler (optional) → return handler
-            auto opened_callback = make_opened_event_callback(weak_handler);
-
-            client
+    return handler->state_->client
+        ->set_event_handler_subscription(ids::events::bc_userPromptClosed,
+                                         make_closed_event_callback(weak))
+        .and_then([handler, weak](auto closed_subscription) {
+            handler->closed_subscription_ = std::move(closed_subscription);
+            return handler->state_->client
                 ->set_event_handler_subscription(
-                    bidi::ids::events::bc_userPromptOpened, opened_callback)
-                .and_then(
-                    [client, weak_handler, handler_ptr](
-                        std::shared_ptr<bidi::core::BiDiSession::Subscription>
-                            subs) {
-                        handler_ptr->opened_subscription_ = std::move(subs);
-                        auto closed_callback =
-                            make_closed_event_callback(weak_handler);
-
-                        return client->set_event_handler_subscription(
-                            bidi::ids::events::bc_userPromptClosed,
-                            closed_callback);
-                    })
-                .finally(
-                    [handler_ptr, result](
-                        std::optional<std::shared_ptr<
-                            bidi::core::BiDiSession::Subscription>>
-                            subs,
-                        const std::optional<boost::system::error_code> &ecc,
-                        const std::exception_ptr &erptr) mutable {
-                        if (subs) {
-                            handler_ptr->closed_subscription_ =
-                                std::move(*subs);
-                        }
-                        if (erptr) {
-                            result.fail(erptr);
-                            return;
-                        }
-                        if (ecc && *ecc) {
-                            result.fail(std::make_exception_ptr(
-                                std::system_error(*ecc)));
-                            return;
-                        }
-                        // Successfully registered both handlers
-                        result.fulfill(handler_ptr);
-                    });
+                    ids::events::bc_userPromptOpened,
+                    make_opened_event_callback(weak))
+                .map([handler](auto opened_subscription) {
+                    handler->opened_subscription_ =
+                        std::move(opened_subscription);
+                    return handler;
+                });
         });
-
-    return result;
 }
 
-/**
- * @brief Check if subscription is active
- *
- * Queries the type-erased subscription for active status.
- *
- * @return true if handler is subscribed to events, false otherwise
- */
+void UserPromptHandler::set_policy(UserPromptHandlerConfig new_config) {
+    if (state_) {
+        state_->config.store(std::make_shared<const UserPromptHandlerConfig>(
+            std::move(new_config)));
+    }
+}
+
 auto UserPromptHandler::is_active() const -> bool {
-    return subscription_.is_active();
+    return opened_subscription_ && opened_subscription_->is_active() &&
+           closed_subscription_ && closed_subscription_->is_active();
 }
 
 /**
@@ -268,23 +195,24 @@ auto UserPromptHandler::is_active() const -> bool {
  *
  * @see ES.28 - Use switch for enums (exhaustive handling)
  */
-void UserPromptHandler::handle_prompt(
+void UserPromptHandler::State::handle_prompt(
     const types::browsing_context::UserPromptOpenedParameters &params) {
     using types::browsing_context::UserPromptResolution;
+    const auto policy = config.load();
     logging::log_debug(
         "UserPromptHandler: Handling prompt in context '" + params.context +
         "' of type " +
         std::string(types::browsing_context::to_string(params.type)) +
         " with policy " +
         std::string(
-            (config_.policy == UserPromptPolicy::AcceptAll    ? "AcceptAll"
-             : config_.policy == UserPromptPolicy::DismissAll ? "DismissAll"
-             : config_.policy == UserPromptPolicy::IgnoreAll  ? "IgnoreAll"
+            (policy->policy == UserPromptPolicy::AcceptAll    ? "AcceptAll"
+             : policy->policy == UserPromptPolicy::DismissAll ? "DismissAll"
+             : policy->policy == UserPromptPolicy::IgnoreAll  ? "IgnoreAll"
                                                               : "Custom")));
 
     // Zero-cost policy dispatch (switch statement, no virtual calls)
     auto resolution = [&]() -> std::optional<UserPromptResolution> {
-        switch (config_.policy) {
+        switch (policy->policy) {
         case UserPromptPolicy::AcceptAll:
             return UserPromptResolution{.accept = true,
                                         .user_text = std::nullopt};
@@ -294,17 +222,23 @@ void UserPromptHandler::handle_prompt(
         case UserPromptPolicy::IgnoreAll:
             return std::nullopt;
         case UserPromptPolicy::Custom:
-            if (!config_.custom_handler) {
+            if (!policy->custom_handler) {
                 return std::nullopt;
             }
-            return (*config_.custom_handler)(params);
+            try {
+                return (*policy->custom_handler)(params);
+            } catch (...) {
+                logging::log_error("User prompt callback failed", {},
+                                   std::current_exception());
+                return std::nullopt;
+            }
         }
         return std::nullopt; // Unreachable, but satisfies compiler
     }();
 
     // Send handleUserPrompt command if resolution provided
-    if (resolution && client_) {
-        auto task = client_->handle_user_prompt(
+    if (resolution) {
+        auto task = client->handle_user_prompt(
             params.context, resolution->accept, resolution->user_text);
         // Fire-and-forget: materialize task with .finally() terminal
         task.finally([](const std::optional<boost::system::error_code> &ec,
@@ -337,7 +271,7 @@ void UserPromptHandler::handle_prompt(
  *
  * @param params Strongly-typed prompt closed parameters
  */
-void UserPromptHandler::on_prompt_closed(
+static void on_prompt_closed(
     const types::browsing_context::UserPromptClosedParameters &params) {
 
     // Log prompt closure for observability
@@ -351,64 +285,31 @@ void UserPromptHandler::on_prompt_closed(
 }
 
 /**
- * @brief Register event handler as Task (wraps awaitable)
- *
- * Converts Client::set_event_handler (which returns awaitable<void>) to
- * Task<void> for use with asyncx composition operators like .and_then() and
- * .map().
- *
- * @param client Client instance
- * @param event_name Event identifier (from bidi::ids::events)
- * @param callback Event handler callback
- * @return Task<void> that completes when handler is registered
- */
-auto UserPromptHandler::register_event_as_task(
-    std::shared_ptr<Client> client, std::string_view event_name,
-    std::function<void(const boost::json::object &)> callback) -> Task<void> {
-
-    auto result = Task<void>::make(client->get_executor());
-
-    boost::asio::co_spawn(
-        client->get_executor(),
-        [client, event_name,
-         callback = std::move(callback)]() -> boost::asio::awaitable<void> {
-            co_await client->set_event_handler(event_name, callback);
-        }(),
-        [result](std::exception_ptr eptr) mutable {
-            if (eptr) {
-                result.fail(eptr);
-            } else {
-                result.fulfill();
-            }
-        });
-
-    return result;
-}
-
-/**
  * @brief Create event handler callback for userPromptOpened
  *
  * Extracts lambda logic to reduce cognitive complexity in create() method.
  * Handles JSON parsing and delegates to handle_prompt().
  *
- * @param weak_handler Weak pointer to handler instance (prevents circular ref)
+ * @param weak_state Weak pointer to handler instance (prevents circular ref)
  * @return Event handler callback function
  */
 auto UserPromptHandler::make_opened_event_callback(
-    std::weak_ptr<UserPromptHandler> weak_handler)
+    std::weak_ptr<State> weak_state)
     -> std::function<void(const boost::json::object &)> {
 
-    return [weak_handler =
-                std::move(weak_handler)](const boost::json::object &params) {
+    return [weak_state =
+                std::move(weak_state)](const boost::json::object &params) {
         logging::log_debug(
             "UserPromptHandler: Received userPromptOpened event");
-        if (auto handler = weak_handler.lock()) {
+        if (auto state = weak_state.lock()) {
             try {
                 auto parsed = from_json_prompt_opened(params);
                 // Post to client's executor to call member safely
-                boost::asio::post(handler->client_->get_executor(),
-                                  [handler, parsed]() mutable {
-                                      handler->handle_prompt(parsed);
+                boost::asio::post(state->client->get_executor(),
+                                  [weak_state, parsed = std::move(parsed)] {
+                                      if (auto owner = weak_state.lock()) {
+                                          owner->handle_prompt(parsed);
+                                      }
                                   });
             } catch (const std::exception &e) {
                 logging::log_error(std::format(
@@ -428,23 +329,25 @@ auto UserPromptHandler::make_opened_event_callback(
  * Extracts lambda logic to reduce cognitive complexity in create() method.
  * Handles JSON parsing and delegates to on_prompt_closed().
  *
- * @param weak_handler Weak pointer to handler instance (prevents circular ref)
+ * @param weak_state Weak pointer to handler instance (prevents circular ref)
  * @return Event handler callback function
  */
 auto UserPromptHandler::make_closed_event_callback(
-    std::weak_ptr<UserPromptHandler> weak_handler)
+    std::weak_ptr<State> weak_state)
     -> std::function<void(const boost::json::object &)> {
 
-    return [weak_handler =
-                std::move(weak_handler)](const boost::json::object &params) {
+    return [weak_state =
+                std::move(weak_state)](const boost::json::object &params) {
         logging::log_debug(
             "UserPromptHandler: Received userPromptClosed event");
-        if (auto handler = weak_handler.lock()) {
+        if (auto state = weak_state.lock()) {
             try {
                 auto parsed = from_json_prompt_closed(params);
-                boost::asio::post(handler->client_->get_executor(),
-                                  [handler, parsed]() mutable {
-                                      handler->on_prompt_closed(parsed);
+                boost::asio::post(state->client->get_executor(),
+                                  [weak_state, parsed = std::move(parsed)] {
+                                      if (weak_state.lock()) {
+                                          on_prompt_closed(parsed);
+                                      }
                                   });
             } catch (const std::exception &e) {
                 logging::log_error(std::format(

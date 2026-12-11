@@ -18,8 +18,8 @@
  *   execution when created.
  * - Composition operators (.map, .and_then, .on_error, .timeout, .retry) build
  *   up a chain of transformations without executing anything.
- * - Terminal operations materialize the chain: .finally(), co_await are the
- *   only triggers that start actual async work.
+ * - Terminal operations such as .finally(), co_await and completion-token
+ *   calls materialize the chain.
  * - This design enables optimization (chain flattening) and clean error
  * handling.
  *
@@ -60,10 +60,12 @@
 #include <exception>
 #include <expected>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <source_location>
 #include <stop_token>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -75,6 +77,15 @@
 namespace asyncx {
 namespace net = boost::asio;
 using EC = boost::system::error_code;
+
+template <class T> class Async;
+
+namespace detail {
+template <class T>
+auto observe_future(net::any_io_executor executor, std::future<T> future,
+                    std::shared_ptr<net::thread_pool> pool,
+                    std::source_location loc) -> Async<T>;
+}
 
 /**
  * @brief Shared state for async operations with cross-executor safety
@@ -105,11 +116,14 @@ using EC = boost::system::error_code;
  *       occurs on a single strand within one io_context.
  */
 template <class T> struct State {
+    using Continuation = std::move_only_function<void(State &)>;
     net::any_io_executor ex; ///< Executor for posting continuations
     std::mutex mx;           ///< Protects done, result, conts (cross-executor)
     bool done{false};        ///< Completion flag
-    std::variant<T, EC, std::exception_ptr> result; ///< Result value or error
-    std::vector<std::function<void()>> conts;       ///< Pending continuations
+    // The stored result is read only after completion.
+    std::variant<T, EC, std::exception_ptr> result{std::in_place_type<EC>};
+    std::vector<Continuation> conts;
+    std::move_only_function<void()> starter;
     std::stop_source stop_src; ///< Cooperative cancellation source
     std::source_location loc;  ///< Source location for diagnostics
 
@@ -131,12 +145,14 @@ template <class T> struct State {
  * @see State<T> for detailed thread-safety documentation
  */
 template <> struct State<void> {
+    using Continuation = std::move_only_function<void(State &)>;
     net::any_io_executor ex; ///< Executor for posting continuations
     std::mutex mx;           ///< Protects done, result, conts (cross-executor)
     bool done{false};        ///< Completion flag
     std::variant<EC, std::exception_ptr, std::monostate>
-        result;                               ///< Error or monostate (success)
-    std::vector<std::function<void()>> conts; ///< Pending continuations
+        result; ///< Error or monostate (success)
+    std::vector<Continuation> conts;
+    std::move_only_function<void()> starter;
     std::stop_source stop_src; ///< Cooperative cancellation source
     std::source_location loc;  ///< Source location for diagnostics
 
@@ -149,111 +165,265 @@ template <> struct State<void> {
         : ex(std::move(e)), loc(where) {}
 };
 
-// Generic awaiter for Async<T> (defined in namespace scope to allow
-// member templates like await_suspend). Specialized for void.
-template <class T> struct async_awaiter {
-    std::shared_ptr<State<T>> st;
-    /**
-     * @brief Fast-path check for completion
-     *
-     * await_ready returns true when the shared state already holds a
-     * completion result. This enables the coroutine to continue without
-     * suspension when the operation finished before the co_await point.
-     */
-    [[nodiscard]] auto await_ready() const noexcept -> bool { return st->done; }
-    template <class Promise>
-    void await_suspend(std::coroutine_handle<Promise> h) {
-        std::scoped_lock lk(st->mx);
-        // Store a continuation that will resume the awaiting coroutine.
-        // The continuation is posted by the fulfiller via net::post so the
-        // resumption happens on the executor stored in the shared state.
-        st->conts.push_back([h]() mutable { h.resume(); });
+namespace detail {
+template <class StateType>
+void post_continuations(
+    const std::shared_ptr<StateType> &state,
+    std::vector<typename StateType::Continuation> continuations) {
+    for (auto &continuation : continuations) {
+        net::post(state->ex,
+                  [state, continuation = std::move(continuation)]() mutable {
+                      continuation(*state);
+                  });
     }
-    auto await_resume() -> T {
-        // On resume inspect the shared result variant. Order matters:
-        // 1) If a value is present, return it.
-        // 2) If an error_code is present, translate to system_error.
-        // 3) Otherwise the stored exception_ptr is rethrown preserving the
-        //    original domain exception type (this is how producers can
-        //    communicate typed exceptions across executors).
-        if (auto p = std::get_if<T>(&st->result)) {
-            return std::move(*p);
-        }
-        if (auto ec = std::get_if<EC>(&st->result)) {
-            throw boost::system::system_error(*ec);
-        }
-        std::rethrow_exception(std::get<std::exception_ptr>(st->result));
-    }
-};
+}
 
-template <> struct async_awaiter<void> {
-    std::shared_ptr<State<void>> st;
-    [[nodiscard]] auto await_ready() const noexcept -> bool { return st->done; }
-    template <class Promise>
-    void await_suspend(std::coroutine_handle<Promise> h) {
-        std::scoped_lock lk(st->mx);
-        st->conts.push_back([h]() mutable { h.resume(); });
-    }
-    void await_resume() {
-        if (auto *ec = std::get_if<EC>(&st->result)) {
-            throw boost::system::system_error(*ec);
+template <class T, class Value>
+void publish_value(const std::shared_ptr<State<T>> &state, Value &&value) {
+    std::vector<typename State<T>::Continuation> continuations;
+    {
+        std::scoped_lock lock(state->mx);
+        if (state->done) {
+            return;
         }
-        if (!std::holds_alternative<std::monostate>(st->result) &&
-            !std::holds_alternative<EC>(st->result)) {
-            std::rethrow_exception(std::get<std::exception_ptr>(st->result));
+        try {
+            state->result.template emplace<T>(std::forward<Value>(value));
+        } catch (...) {
+            state->result.template emplace<std::exception_ptr>(
+                std::current_exception());
+        }
+        state->done = true;
+        continuations.swap(state->conts);
+    }
+    post_continuations(state, std::move(continuations));
+}
+
+template <class StateType, class Observer>
+void attach(std::shared_ptr<StateType> state, Observer observe) {
+    std::move_only_function<void()> starter;
+    bool completed;
+    {
+        std::scoped_lock lock(state->mx);
+        completed = state->done;
+        if (!completed) {
+            state->conts.emplace_back(
+                [observe = std::move(observe)](StateType &ready) mutable {
+                    observe(ready, false);
+                });
+            starter.swap(state->starter);
         }
     }
-};
+    if (starter) {
+        starter();
+    } else if (completed) {
+        // The callback can release the last public handle to this state.
+        observe(*state, true);
+    }
+}
 
-// ---------- Helper functions for CompletionToken handling ----------
-namespace {
+using StopCallback = std::stop_callback<std::function<void()>>;
 
-// Dispatches handler for void result type
+template <class Source, class Destination>
+auto pipe_completion(Source source, Destination destination, auto handler) {
+    auto stop = std::make_shared<StopCallback>(
+        destination.get_stop_token(),
+        [weak = source.weak()] { weak.try_request_stop(); });
+    source.finally([destination, stop = std::move(stop),
+                    handler = std::move(handler)](auto &&...args) mutable {
+        try {
+            handler(destination, std::forward<decltype(args)>(args)...);
+        } catch (...) {
+            destination.fail(std::current_exception());
+        }
+    });
+}
+
+template <class Destination>
+void forward_failure(const Destination &destination, std::optional<EC> ec,
+                     std::exception_ptr failure) {
+    if (failure) {
+        destination.fail(std::move(failure));
+    } else {
+        destination.fail(ec.value_or(net::error::operation_aborted));
+    }
+}
+
+template <class Operation>
+void forward_result(Operation source, Operation destination) {
+    pipe_completion(
+        std::move(source), destination, [](auto out, auto... completion) {
+            if constexpr (std::is_void_v<typename Operation::value_type>) {
+                auto [ec, failure] = std::tuple(std::move(completion)...);
+                if (ec || failure) {
+                    forward_failure(out, ec, failure);
+                } else {
+                    out.fulfill();
+                }
+            } else {
+                auto [value, ec, failure] =
+                    std::tuple(std::move(completion)...);
+                if (value) {
+                    out.fulfill(std::move(*value));
+                } else {
+                    forward_failure(out, ec, failure);
+                }
+            }
+        });
+}
+template <class T, class F>
+void observe_result(const std::shared_ptr<State<T>> &operation_state, F f) {
+    attach(operation_state,
+           [f = std::move(f)](State<T> &state, bool immediate) mutable {
+               std::optional<T> value;
+               std::optional<EC> ec;
+               std::exception_ptr failure;
+               try {
+                   std::scoped_lock lock(state.mx);
+                   if (auto *stored = std::get_if<T>(&state.result)) {
+                       if constexpr (std::is_copy_constructible_v<T>) {
+                           value.emplace(*stored);
+                       } else {
+                           value.emplace(std::move(*stored));
+                       }
+                   } else if (auto *error = std::get_if<EC>(&state.result)) {
+                       ec = *error;
+                   } else {
+                       failure = std::get<std::exception_ptr>(state.result);
+                   }
+               } catch (...) {
+                   // Failure to materialize the result belongs to this
+                   // observer.
+                   failure = std::current_exception();
+               }
+               std::invoke(f, immediate, std::move(value), ec, failure);
+           });
+}
+
+template <class F>
+void observe_result(const std::shared_ptr<State<void>> &operation_state, F f) {
+    attach(operation_state,
+           [f = std::move(f)](State<void> &state, bool immediate) mutable {
+               if (const auto *ec = std::get_if<EC>(&state.result)) {
+                   std::invoke(f, immediate, std::optional<EC>{*ec},
+                               std::exception_ptr{});
+               } else if (const auto *failure =
+                              std::get_if<std::exception_ptr>(&state.result)) {
+                   std::invoke(f, immediate, std::optional<EC>{}, *failure);
+               } else {
+                   std::invoke(f, immediate, std::optional<EC>{},
+                               std::exception_ptr{});
+               }
+           });
+}
+
 template <class Handler>
-void dispatch_void_completion(std::shared_ptr<Handler> sp,
-                              std::optional<boost::system::error_code> ec) {
-    (*sp)(ec.value_or(boost::system::error_code{}));
+void complete_token(Handler &handler, std::optional<EC> error,
+                    const std::exception_ptr &failure) {
+    const EC fallback = failure ? net::error::operation_aborted : EC{};
+    std::move(handler)(error.value_or(fallback));
 }
 
-// Dispatches handler for non-void result type with success
-template <class T, class Handler>
-void dispatch_value_completion(std::shared_ptr<Handler> sp, std::optional<T> v,
-                               std::optional<boost::system::error_code> ec) {
+template <class Handler, class T>
+void complete_token(Handler &handler, std::optional<T> &&value,
+                    std::optional<EC> error, const std::exception_ptr &) {
+    if (value && !error) {
+        std::move(handler)(EC{}, std::move(*value));
+    } else {
+        std::move(handler)(error.value_or(net::error::operation_aborted), T{});
+    }
+}
 
-    // Early return: Success case
-    if (v && !ec) {
-        (*sp)(boost::system::error_code{}, std::move(*v));
-        return;
+template <bool ForwardResult = false, class T, class Weak, class Handler>
+void attach_token_completion(const std::shared_ptr<State<T>> &state, Weak weak,
+                             Handler handler) {
+    auto source_executor = state->ex;
+    auto executor = net::get_associated_executor(handler, source_executor);
+    auto allocator = net::get_associated_allocator(handler);
+    auto slot = net::get_associated_cancellation_slot(handler);
+    if (slot.is_connected()) {
+        slot.assign([weak = std::move(weak)](net::cancellation_type type) {
+            if (type != net::cancellation_type::none) {
+                weak.try_request_stop();
+            }
+        });
     }
 
-    // Early return: Error case
-    if (ec) {
-        (*sp)(*ec, T{});
-        return;
-    }
-
-    // Default: Cancelled
-    (*sp)(boost::asio::error::operation_aborted, T{});
+    observe_result(state, [handler = std::move(handler), executor, allocator,
+                           slot,
+                           source_work = net::make_work_guard(source_executor),
+                           handler_work = net::make_work_guard(executor)](
+                              bool immediate, auto &&...result) mutable {
+        auto completion =
+            [handler = std::move(handler), slot, work = std::move(handler_work),
+             ... result = std::forward<decltype(result)>(result)]() mutable {
+                slot.clear();
+                work.reset();
+                if constexpr (ForwardResult) {
+                    std::move(handler)(std::move(result)...);
+                } else {
+                    complete_token(handler, std::move(result)...);
+                }
+            };
+        auto bound = net::bind_allocator(allocator, std::move(completion));
+        source_work.reset();
+        if (immediate) {
+            net::post(executor, std::move(bound));
+        } else {
+            net::dispatch(executor, std::move(bound));
+        }
+    });
 }
 
-// Creates completion callback for void result
-template <class Handler>
-auto make_void_completion_callback(
-    std::shared_ptr<Handler> sp, std::optional<boost::system::error_code> ec) {
-    return [sp, ec]() mutable { dispatch_void_completion(sp, ec); };
-}
-
-// Creates completion callback for non-void result
-template <class T, class Handler>
-auto make_value_completion_callback(
-    std::shared_ptr<Handler> sp, std::optional<T> v,
-    std::optional<boost::system::error_code> ec) {
-    return [sp, v = std::move(v), ec]() mutable {
-        dispatch_value_completion<T>(sp, std::move(v), ec);
+template <class T, class Weak, class CompletionToken>
+auto initiate_result(std::shared_ptr<State<T>> state, Weak weak,
+                     CompletionToken token) {
+    using Signature = std::conditional_t<
+        std::is_void_v<T>, void(std::optional<EC>, std::exception_ptr),
+        void(std::optional<T>, std::optional<EC>, std::exception_ptr)>;
+    auto initiation = [state = std::move(state),
+                       weak = std::move(weak)](auto handler) mutable {
+        attach_token_completion<true>(state, std::move(weak),
+                                      std::move(handler));
     };
+    return net::async_initiate<CompletionToken, Signature>(
+        std::move(initiation), token);
 }
 
-} // anonymous namespace
+template <class T>
+inline constexpr auto unpack_result = [](auto &&...completion) -> T {
+    auto result = std::forward_as_tuple(
+        std::forward<decltype(completion)>(completion)...);
+    constexpr auto error_index = std::is_void_v<T> ? 0 : 1;
+    if (const auto &failure = std::get<error_index + 1>(result)) {
+        std::rethrow_exception(failure);
+    }
+    if (const auto &error = std::get<error_index>(result); error && *error) {
+        throw boost::system::system_error(*error);
+    }
+    if constexpr (!std::is_void_v<T>) {
+        return std::move(std::get<0>(result)).value();
+    }
+};
+
+template <class T, class Weak, class Executor = net::any_io_executor>
+auto await_result(std::shared_ptr<State<T>> state, Weak weak,
+                  net::use_awaitable_t<Executor> token = {})
+    -> net::awaitable<T, Executor> {
+    auto result =
+        co_await initiate_result(std::move(state), std::move(weak), token);
+    if constexpr (std::is_void_v<T>) {
+        std::apply(unpack_result<T>, std::move(result));
+    } else {
+        co_return std::apply(unpack_result<T>, std::move(result));
+    }
+}
+
+template <class T>
+auto discard_result(net::awaitable<T> result) -> net::awaitable<void> {
+    static_cast<void>(co_await std::move(result));
+}
+
+} // namespace detail
 
 /**
  * @brief Executor-agnostic async operation with lazy evaluation
@@ -290,14 +460,17 @@ auto make_value_completion_callback(
  * );
  * @endcode
  *
- * @note This class is move-only and uses shared_ptr for shared state
- * management.
+ * Copies of an Async share the operation's start and completion state.
  *
  * @see State<T> for mutex synchronization details
  * @see bidi::core::ThreadingContext for strand-based alternative (single
  * executor)
  */
 template <class T = void> class Async {
+    template <class U>
+    friend auto as_expected(Async<U> op)
+        -> net::awaitable<std::expected<U, EC>>;
+
     std::shared_ptr<State<T>> st_;
     explicit Async(std::shared_ptr<State<T>> st) : st_(std::move(st)) {}
 
@@ -316,6 +489,26 @@ template <class T = void> class Async {
                      std::source_location loc = std::source_location::current())
         -> Async<T> {
         return Async<T>(std::make_shared<State<T>>(ex, loc));
+    }
+
+    /// Create an operation whose producer starts on first terminal use.
+    template <class Initiator>
+    static auto
+    defer(net::any_io_executor executor, Initiator init,
+          std::source_location loc = std::source_location::current()) -> Async {
+        auto operation = make(std::move(executor), loc);
+        operation.st_->starter = [weak = std::weak_ptr(operation.st_),
+                                  init = std::move(init)]() mutable {
+            if (auto state = weak.lock()) {
+                Async result(std::move(state));
+                try {
+                    std::invoke(init, result);
+                } catch (...) {
+                    result.fail(std::current_exception());
+                }
+            }
+        };
+        return operation;
     }
 
     [[nodiscard]] auto get_executor() const -> net::any_io_executor {
@@ -343,8 +536,7 @@ template <class T = void> class Async {
 
     // Implicit conversion to boost::asio::awaitable<void>
     operator net::awaitable<void>() const {
-        auto self = *this;
-        return (self)();
+        return detail::discard_result((*this)());
     }
 
     // Implicit conversion to boost::asio::awaitable<T>
@@ -354,10 +546,8 @@ template <class T = void> class Async {
     }
 
     /**
-     * @note The implicit conversions above capture `*this` by value to keep
-     * the shared state alive for the duration of the awaitable. This avoids
-     * use-after-move or lifetime issues when an Async is materialized inside
-     * a temporary expression in a coroutine.
+     * @note The returned awaitables own the shared state and can outlive
+     * the Async handle.
      */
 
     void cancel() { st_->stop_src.request_stop(); }
@@ -370,41 +560,30 @@ template <class T = void> class Async {
         std::conditional_t<std::is_void_v<T>, void(boost::system::error_code),
                            void(boost::system::error_code, T)>;
 
+    template <class Executor>
+    auto operator()(net::use_awaitable_t<Executor> token) const
+        -> net::awaitable<T, Executor> {
+        return detail::await_result(st_, weak(), token);
+    }
+
+    template <class Allocator>
+    auto operator()(net::use_future_t<Allocator> token) const
+        -> std::future<T> {
+        return detail::initiate_result(st_, weak(),
+                                       token(detail::unpack_result<T>));
+    }
+
 #if defined(BOOST_ASIO_HAS_CONCEPTS)
     template <boost::asio::completion_token_for<signature_t> CompletionToken>
 #else
     template <BOOST_ASIO_COMPLETION_TOKEN_FOR(signature_t) CompletionToken>
 #endif
     auto operator()(CompletionToken token) const {
-        // Signature depends on T: void(error_code) or void(error_code, T)
-
-        auto initiation = [self = *this]<class Handler>(Handler &&handler) {
-            using handler_t = std::decay_t<Handler>;
-
-            // Extract associated objects from handler
-            auto executor = boost::asio::get_associated_executor(
-                handler, boost::asio::system_executor());
-            auto allocator = boost::asio::get_associated_allocator(handler);
-            auto cancel_slot =
-                boost::asio::get_associated_cancellation_slot(handler);
-
-            // Wrap handler in shared_ptr for lambda capture
-            auto handler_ptr =
-                std::make_shared<handler_t>(std::forward<Handler>(handler));
-
-            // Setup cancellation propagation
-            self.setup_cancellation_propagation(cancel_slot);
-
-            // Attach appropriate completion handler based on T
-            if constexpr (std::is_void_v<T>) {
-                self.attach_void_completion_handler(handler_ptr, executor,
-                                                    allocator);
-            } else {
-                self.attach_value_completion_handler(handler_ptr, executor,
-                                                     allocator);
-            }
+        auto initiation = [self = *this](auto &&handler) {
+            detail::attach_token_completion(
+                self.st_, self.weak(),
+                std::forward<decltype(handler)>(handler));
         };
-
         return boost::asio::async_initiate<CompletionToken, signature_t>(
             initiation, token);
     }
@@ -428,6 +607,10 @@ template <class T = void> class Async {
      *   occurred (e.g. transport or cancellation error) it will be propagated
      *   unchanged.
      *
+     * The explicit use_awaitable and use_future tokens also preserve
+     * exceptions. Direct co_await uses Asio's error_code completion signature,
+     * which reports a stored exception as operation_aborted.
+     *
      * Note: producers may call `fail(std::exception_ptr)` to record domain
      * exceptions. This adapter ensures those exceptions are preserved for
      * `co_await` consumers rather than being masked as a generic
@@ -441,8 +624,7 @@ template <class T = void> class Async {
      *
      * **Pattern 1 (Preferred): Direct co_await on temporaries**
      * @code
-     * // Most common: co_await directly on function return (rvalue)
-     * auto result = co_await client->navigate(ctx, url);
+     * auto result = co_await client->navigate(ctx, url)();
      * @endcode
      *
      * **Pattern 2: Parallel composition (when needed)**
@@ -471,108 +653,46 @@ template <class T = void> class Async {
      * }
      * @endcode
      */
-    auto operator()() -> boost::asio::awaitable<T> {
-        if constexpr (std::is_void_v<T>) {
-            try {
-                co_await (*this)(boost::asio::use_awaitable);
-                co_return;
-            } catch (const boost::system::system_error & /*se*/) {
-                std::exception_ptr eptr;
-                {
-                    std::scoped_lock lk(st_->mx);
-                    if (auto p =
-                            std::get_if<std::exception_ptr>(&st_->result)) {
-                        eptr = *p;
-                    }
-                }
-                if (eptr) {
-                    std::rethrow_exception(eptr);
-                }
-                throw;
-            }
-        } else {
-            try {
-                co_return co_await (*this)(boost::asio::use_awaitable);
-            } catch (const boost::system::system_error & /*se*/) {
-                std::exception_ptr eptr;
-                {
-                    std::scoped_lock lk(st_->mx);
-                    if (auto p =
-                            std::get_if<std::exception_ptr>(&st_->result)) {
-                        eptr = *p;
-                    }
-                }
-                if (eptr) {
-                    std::rethrow_exception(eptr);
-                }
-                throw;
-            }
-        }
+    auto operator()() const -> net::awaitable<T> {
+        return detail::await_result(st_, weak());
     }
 
     template <class Fn>
     auto on_error(Fn fn,
                   std::source_location loc = std::source_location::current())
         -> Async<T> {
-        auto &a = *this;
-        // Capture the executor from this Async. The executor is used to
-        // create downstream Async objects and to post continuations.
-        auto ex = a.get_executor();
-        auto out = Async<T>::make(ex, loc);
-
-        a.finally([out, fn, loc](std::optional<T> v, std::optional<EC> ec,
-                                 std::exception_ptr ep) mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            if (v) {
-                out.fulfill(std::move(*v));
-                return;
-            }
-            // Tap (side-effect); if only an exception is present, pass EC{}.
-            try {
-                if (ec) {
-                    fn(*ec);
-                } else {
-                    // fn(EC{});
-                }
-            } catch (...) { // NOLINT
-                // Never let exceptions escape the handler; swallow to avoid
-                // terminating the process from user-provided handlers.
-            }
-            if (ec) {
-                out.fail(*ec);
-            } else {
-                out.fail(ep);
-            }
-        });
-        return out;
+        return defer(
+            st_->ex,
+            [source = *this, fn = std::move(fn)](Async out) mutable {
+                detail::pipe_completion(
+                    source, out,
+                    [fn = std::move(fn)](Async result, std::optional<T> value,
+                                         std::optional<EC> ec,
+                                         std::exception_ptr failure) {
+                        if (value) {
+                            result.fulfill(std::move(*value));
+                            return;
+                        }
+                        if (ec) {
+                            try {
+                                std::invoke(fn, *ec);
+                            } catch (...) {
+                            }
+                        }
+                        detail::forward_failure(result, ec, failure);
+                    });
+            },
+            loc);
     }
 
     // --- complete success/error (now const) ---
     void fulfill(T v) const {
-        std::vector<std::function<void()>> cs;
         assert(st_ != nullptr);
-        {
-            std::scoped_lock lk(st_->mx);
-            if (st_->done) {
-                return;
-            }
-            st_->done = true;
-            st_->result = std::move(v);
-            cs.swap(st_->conts);
-        }
-        // Post continuations to the executor stored in the shared state.
-        // Posting (instead of calling inline) ensures continuations run on
-        // the intended executor and avoids unexpectedly re-entering user
-        // code on the fulfiller's thread which could violate assumptions
-        // about executor affinity.
-        for (auto &c : cs) {
-            net::post(st_->ex, std::move(c));
-        }
+        detail::publish_value(st_, std::move(v));
     }
 
     void fail(EC ec) const {
-        std::vector<std::function<void()>> cs;
+        std::vector<typename State<T>::Continuation> cs;
         {
             std::scoped_lock lk(st_->mx);
             if (st_->done) {
@@ -584,13 +704,11 @@ template <class T = void> class Async {
         }
         // See note in fulfill(): post continuations to preserve executor
         // affinity and avoid surprising inline invocation of user handlers.
-        for (auto &c : cs) {
-            net::post(st_->ex, std::move(c));
-        }
+        detail::post_continuations(st_, std::move(cs));
     }
 
     void fail(std::exception_ptr eptr) const {
-        std::vector<std::function<void()>> cs;
+        std::vector<typename State<T>::Continuation> cs;
         {
             std::scoped_lock lk(st_->mx);
             if (st_->done) {
@@ -602,212 +720,128 @@ template <class T = void> class Async {
         }
         // Rethrow semantics: producers store exception_ptr here. Consumers
         // expecting typed domain exceptions will receive the original type
-        // when awaiting (see async_awaiter::await_resume()).
-        for (auto &c : cs) {
-            net::post(st_->ex, std::move(c));
-        }
+        // when awaiting.
+        detail::post_continuations(st_, std::move(cs));
     }
 
-    // --- map / and_then / recover / finally ---
+    using MapArgument =
+        std::conditional_t<std::is_copy_constructible_v<T>, const T &, T &&>;
+
     template <class F>
-    auto map(F f,
-             const std::source_location &loc = std::source_location::current())
-        -> Async<std::invoke_result_t<F, const T &>> {
-        using U = std::invoke_result_t<F, const T &>;
-        auto next = Async<U>::make(st_->ex, loc);
-        auto cont = [st = st_, next, f = std::move(f), loc]() mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            if (auto p = std::get_if<T>(&st->result)) {
-                try {
-                    next.fulfill(std::invoke(f, *p));
-                } catch (...) {
-                    next.fail(std::current_exception());
-                }
-            } else if (auto ec = std::get_if<EC>(&st->result)) {
-                next.fail(*ec);
-            } else {
-                next.fail(std::get<std::exception_ptr>(st->result));
-            }
-        };
-        try {
-            attach_or_run(std::move(cont));
-        } catch (...) {
-            // EXCEPTION SAFETY FIX: If attach_or_run throws (e.g., bad_alloc),
-            // fail next to prevent hang and notify caller of allocation
-            // failure.
-            next.fail(std::current_exception());
-        }
-        return next;
+    auto map(F f, std::source_location loc = std::source_location::current())
+        -> Async<std::invoke_result_t<F, MapArgument>> {
+        using U = std::invoke_result_t<F, MapArgument>;
+        return Async<U>::defer(
+            st_->ex,
+            [source = *this, f = std::move(f)](Async<U> out) mutable {
+                detail::pipe_completion(
+                    source, out,
+                    [f = std::move(f)](Async<U> result, std::optional<T> value,
+                                       std::optional<EC> ec,
+                                       std::exception_ptr failure) mutable {
+                        if (!value) {
+                            detail::forward_failure(result, ec, failure);
+                        } else if constexpr (std::is_void_v<U>) {
+                            std::invoke(f, static_cast<MapArgument>(*value));
+                            result.fulfill();
+                        } else {
+                            result.fulfill(std::invoke(
+                                f, static_cast<MapArgument>(*value)));
+                        }
+                    });
+            },
+            loc);
     }
 
     template <class F>
-    auto
-    and_then(F f,
-             const std::source_location &loc = std::source_location::current())
-        -> decltype(std::invoke(f, std::declval<T &&>())) {
-        using R = decltype(std::invoke(f, std::declval<T &&>()));
-        using U = typename R::value_type;
-
-        auto next = R::make(st_->ex);
-        auto cont = [st = st_, next, f = std::move(f), loc]() mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            if (auto p = std::get_if<T>(&st->result)) {
-                try {
-                    auto nxt = std::invoke(f, std::move(*p));
-                    if constexpr (std::is_void_v<U>) {
-                        nxt.finally([next](std::optional<EC> ec,
-                                           std::exception_ptr ep) {
-                            if (!ec && !ep) {
-                                next.fulfill();
-                            } else if (ec) {
-                                next.fail(*ec);
-                            } else {
-                                next.fail(ep);
-                            }
-                        });
-                    } else {
-                        nxt.finally([next](std::optional<U> v,
-                                           std::optional<EC> ec,
-                                           std::exception_ptr ep) {
-                            if (v) {
-                                next.fulfill(*v);
-                            } else if (ec) {
-                                next.fail(*ec);
-                            } else {
-                                next.fail(ep);
-                            }
-                        });
-                    }
-                } catch (...) {
-                    next.fail(std::current_exception());
-                }
-            } else if (auto ec = std::get_if<EC>(&st->result)) {
-                next.fail(*ec);
-            } else {
-                next.fail(std::get<std::exception_ptr>(st->result));
-            }
-        };
-        try {
-            attach_or_run(std::move(cont));
-        } catch (...) {
-            // EXCEPTION SAFETY FIX: If attach_or_run throws (e.g., bad_alloc),
-            // fail next to prevent hang and notify caller of allocation
-            // failure.
-            next.fail(std::current_exception());
-        }
-        return next;
+    auto and_then(F f,
+                  std::source_location loc = std::source_location::current())
+        -> std::invoke_result_t<F, T &&> {
+        using R = std::invoke_result_t<F, T &&>;
+        return R::defer(
+            st_->ex,
+            [source = *this, f = std::move(f)](R out) mutable {
+                detail::pipe_completion(
+                    source, out,
+                    [f = std::move(f)](R result, std::optional<T> value,
+                                       std::optional<EC> ec,
+                                       std::exception_ptr failure) mutable {
+                        if (!value) {
+                            detail::forward_failure(result, ec, failure);
+                        } else if (result.get_stop_token().stop_requested()) {
+                            result.fail(EC(net::error::operation_aborted));
+                        } else {
+                            detail::forward_result(
+                                std::invoke(f, std::move(*value)), result);
+                        }
+                    });
+            },
+            loc);
     }
 
     template <class F>
     auto recover(F f,
                  std::source_location loc = std::source_location::current())
-        -> Async<T> {
-        auto next = Async<T>::make(st_->ex, loc);
-        auto cont = [st = st_, next, f = std::move(f), loc]() mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            if (auto p = std::get_if<T>(&st->result)) {
-                next.fulfill(std::move(*p));
-                return;
-            }
-            try {
-                if (auto ec = std::get_if<EC>(&st->result)) {
-                    next.fulfill(std::invoke(f, *ec));
-                } else {
-                    next.fulfill(std::invoke(f, EC{}));
-                }
-            } catch (...) {
-                next.fail(std::current_exception());
-            }
-        };
-        try {
-            attach_or_run(std::move(cont));
-        } catch (...) {
-            // EXCEPTION SAFETY FIX: If attach_or_run throws (e.g., bad_alloc),
-            // fail next to prevent hang and notify caller of allocation
-            // failure.
-            next.fail(std::current_exception());
-        }
-        return next;
+        -> Async {
+        return defer(
+            st_->ex,
+            [source = *this, f = std::move(f)](Async out) mutable {
+                detail::pipe_completion(
+                    source, out,
+                    [f = std::move(f)](Async result, std::optional<T> value,
+                                       std::optional<EC> ec,
+                                       std::exception_ptr) mutable {
+                        if (value) {
+                            result.fulfill(std::move(*value));
+                        } else {
+                            result.fulfill(std::invoke(f, ec.value_or(EC{})));
+                        }
+                    });
+            },
+            loc);
     }
 
     template <class F>
-    void finally(F f, const std::source_location &loc =
+    void finally(F f, const std::source_location & =
                           std::source_location::current()) const {
-        auto cont = [st = st_, f = std::move(f), loc]() mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            std::optional<T> v;
-            std::optional<EC> ec;
-            std::exception_ptr ep;
-
-            if (auto pv = std::get_if<T>(&st->result)) {
-                v = std::move(*pv); // Move for move-only types
-            } else if (auto pe = std::get_if<EC>(&st->result)) {
-                ec = *pe;
-            } else {
-                ep = std::get<std::exception_ptr>(st->result);
-            }
-
-            std::invoke(f, std::move(v), std::move(ec), ep);
-        };
-        attach_or_run(std::move(cont));
+        detail::observe_result(
+            st_, [f = std::move(f)](bool, auto &&...result) mutable {
+                std::invoke(f, std::forward<decltype(result)>(result)...);
+            });
     }
 
-    auto
-    await(const std::source_location &loc = std::source_location::current())
-        -> auto & {
-        attach_or_run([loc]() {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-        });
-
+    auto await(const std::source_location & = std::source_location::current())
+        -> Async & {
+        detail::attach(st_, [](State<T> &, bool) {});
         return *this;
     }
 
     template <class F>
     void await_error(F f, const std::source_location &loc =
                               std::source_location::current()) const {
-        auto cont = [st = st_, f = std::move(f), loc]() mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            std::optional<EC> ec;
-            std::exception_ptr ep;
-            if (auto pe = std::get_if<EC>(&st->result)) {
-                ec = *pe;
-            } else {
-                ep = std::get<std::exception_ptr>(st->result);
-            }
-            if (ec) {
-                std::invoke(f, *ec);
-            }
-        };
-        attach_or_run(std::move(cont));
+        finally(
+            [f = std::move(f)](auto, auto ec, auto) mutable {
+                if (ec) {
+                    std::invoke(f, *ec);
+                }
+            },
+            loc);
     }
 
+    // The result reference is valid during the callback invocation.
     template <class F>
     void await(F f, const std::source_location &loc =
                         std::source_location::current()) const {
-        auto cont = [st = st_, f = std::move(f), loc]() mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            std::optional<T &> v;
-            std::optional<EC> ec;
-            std::exception_ptr ep;
-
-            if (auto pv = std::get_if<T>(&st->result)) {
-                v.emplace(*pv);
-            } else if (auto pe = std::get_if<EC>(&st->result)) {
-                ec = *pe;
-            } else {
-                ep = std::get<std::exception_ptr>(st->result);
-            }
-
-            std::invoke(f, std::move(v), std::move(ec), ep);
-        };
-        attach_or_run(std::move(cont));
+        finally(
+            [f = std::move(f)](std::optional<T> result, auto ec,
+                               auto failure) mutable {
+                std::optional<std::reference_wrapper<T>> value;
+                if (result) {
+                    value.emplace(*result);
+                }
+                std::invoke(f, std::move(value), ec, failure);
+            },
+            loc);
     }
 
     // Lightweight non-owning handle to the shared state. Use this in
@@ -822,7 +856,7 @@ template <class T = void> class Async {
         }
         void try_fail(const EC &ec) const noexcept {
             if (auto s = wst.lock()) {
-                std::vector<std::function<void()>> cs;
+                std::vector<typename State<T>::Continuation> cs;
                 {
                     std::scoped_lock lk(s->mx);
                     if (s->done) {
@@ -832,9 +866,7 @@ template <class T = void> class Async {
                     s->result = ec;
                     cs.swap(s->conts);
                 }
-                for (auto &c : cs) {
-                    net::post(s->ex, std::move(c));
-                }
+                detail::post_continuations(s, std::move(cs));
             }
         }
 
@@ -849,7 +881,7 @@ template <class T = void> class Async {
         // try_fail overload for exception_ptr (non-void T)
         void try_fail(std::exception_ptr ep) const noexcept {
             if (auto s = wst.lock()) {
-                std::vector<std::function<void()>> cs;
+                std::vector<typename State<T>::Continuation> cs;
                 {
                     std::scoped_lock lk(s->mx);
                     if (s->done) {
@@ -859,9 +891,7 @@ template <class T = void> class Async {
                     s->result = ep;
                     cs.swap(s->conts);
                 }
-                for (auto &c : cs) {
-                    net::post(s->ex, std::move(c));
-                }
+                detail::post_continuations(s, std::move(cs));
             }
         }
 
@@ -869,49 +899,21 @@ template <class T = void> class Async {
         template <typename U = T>
         std::enable_if_t<!std::is_void_v<U>, void>
         try_fulfill(const T &v) const noexcept {
-            if (auto s = wst.lock()) {
-                std::vector<std::function<void()>> cs;
-                {
-                    std::scoped_lock lk(s->mx);
-                    if (s->done) {
-                        return;
-                    }
-                    s->done = true;
-                    s->result = v;
-                    cs.swap(s->conts);
-                }
-                for (auto &c : cs) {
-                    net::post(s->ex, std::move(c));
-                }
-            }
+            publish(v);
         }
 
         // rvalue overload to avoid copy when possible
         template <typename U = T>
         std::enable_if_t<!std::is_void_v<U>, void>
         try_fulfill(T &&v) const noexcept {
-            if (auto s = wst.lock()) {
-                std::vector<std::function<void()>> cs;
-                {
-                    std::scoped_lock lk(s->mx);
-                    if (s->done) {
-                        return;
-                    }
-                    s->done = true;
-                    s->result = std::move(v);
-                    cs.swap(s->conts);
-                }
-                for (auto &c : cs) {
-                    net::post(s->ex, std::move(c));
-                }
-            }
+            publish(std::move(v));
         }
 
         // try_fulfill for void
         template <typename U = T>
         std::enable_if_t<std::is_void_v<U>, void> try_fulfill() const noexcept {
             if (auto s = wst.lock()) {
-                std::vector<std::function<void()>> cs;
+                std::vector<typename State<T>::Continuation> cs;
                 {
                     std::scoped_lock lk(s->mx);
                     if (s->done) {
@@ -921,9 +923,18 @@ template <class T = void> class Async {
                     s->result = std::monostate{};
                     cs.swap(s->conts);
                 }
-                for (auto &c : cs) {
-                    net::post(s->ex, std::move(c));
+                detail::post_continuations(s, std::move(cs));
+            }
+        }
+
+      private:
+        template <class Value> void publish(Value &&value) const noexcept {
+            try {
+                if (auto state = wst.lock()) {
+                    detail::publish_value(state, std::forward<Value>(value));
                 }
+            } catch (...) {
+                // The weak handle cannot report an executor submission failure.
             }
         }
     };
@@ -934,80 +945,6 @@ template <class T = void> class Async {
 
     void release() noexcept { st_ = {}; }
 
-  private:
-    // ========== Private helpers for operator()(CompletionToken) ==========
-
-    // Setup cancellation propagation from handler's slot to this Async
-    template <class CancellationSlot>
-    void setup_cancellation_propagation(CancellationSlot &slot) const {
-        if (!slot.is_connected()) {
-            return;
-        }
-
-        slot.assign([weak = this->weak()](boost::asio::cancellation_type) {
-            weak.try_request_stop();
-        });
-    }
-
-    // Create and attach the finally callback for void result type
-    template <class Handler>
-    void attach_void_completion_handler(
-        std::shared_ptr<Handler> handler_ptr, net::any_io_executor executor,
-        boost::asio::associated_allocator_t<Handler> allocator) const {
-
-        auto finally_cb = [sp = handler_ptr, ex = std::move(executor),
-                           alloc = allocator](
-                              std::optional<boost::system::error_code> ec,
-                              const std::exception_ptr &) mutable {
-            auto completion = make_void_completion_callback(sp, ec);
-            boost::asio::dispatch(
-                ex, boost::asio::bind_allocator(alloc, std::move(completion)));
-        };
-
-        this->finally(std::move(finally_cb));
-    }
-
-    // Create and attach the finally callback for non-void result type
-    template <class Handler>
-    void attach_value_completion_handler(
-        std::shared_ptr<Handler> handler_ptr, net::any_io_executor executor,
-        boost::asio::associated_allocator_t<Handler> allocator) const {
-
-        auto finally_cb =
-            [sp = handler_ptr, ex = std::move(executor), alloc = allocator](
-                std::optional<T> value,
-                std::optional<boost::system::error_code> error_code,
-                const std::exception_ptr &) mutable {
-                auto completion = make_value_completion_callback<T>(
-                    sp, std::move(value), error_code);
-                boost::asio::dispatch(ex, boost::asio::bind_allocator(
-                                              alloc, std::move(completion)));
-            };
-
-        this->finally(std::move(finally_cb));
-    }
-
-    void attach_or_run(std::function<void()> c) const {
-        std::optional<std::function<void()>> run_inline;
-        {
-            std::scoped_lock lk(st_->mx);
-            if (!st_->done) {
-                st_->conts.push_back(std::move(c));
-            } else {
-                // CRITICAL FIX: Move continuation INSIDE the lock to prevent
-                // race where fulfill() could capture it from vector while we
-                // try to invoke it, causing double-execution.
-                run_inline = std::move(c);
-            }
-        }
-        if (run_inline) {
-            // If the state is already done, run the continuation inline to
-            // ensure composed combinators observe completion immediately
-            // and can cancel other operations deterministically.
-            std::invoke(std::move(*run_inline));
-        }
-    }
-
   public:
     // ---------- factories ----------
     template <class U>
@@ -1016,19 +953,7 @@ template <class T = void> class Async {
                 const std::shared_ptr<boost::asio::thread_pool> &pool = nullptr,
                 std::source_location loc = std::source_location::current())
         -> Async<U> {
-        auto a = Async<U>::make(ex, loc);
-        auto &target_pool = pool ? *pool : webdriver::global_thread_pool();
-        boost::asio::post(target_pool, [a, f = std::move(fut)]() mutable {
-            try {
-                auto v = f.get();
-                a.fulfill(std::move(v));
-            } catch (const boost::system::system_error &se) {
-                a.fail(se.code());
-            } catch (...) {
-                a.fail(std::current_exception());
-            }
-        });
-        return a;
+        return detail::observe_future(std::move(ex), std::move(fut), pool, loc);
     }
 
     template <class Initiator>
@@ -1036,22 +961,30 @@ template <class T = void> class Async {
     from_callback(net::any_io_executor ex, Initiator init,
                   std::source_location loc = std::source_location::current())
         -> Async<T> {
-        auto a = Async<T>::make(ex, loc);
-        init(
-            [a](EC ec, T v) {
-                if (ec) {
-                    a.fail(ec);
-                } else {
-                    a.fulfill(std::move(v));
-                }
+        return defer(
+            ex,
+            [init = std::move(init)](Async a) mutable {
+                std::invoke(
+                    init,
+                    [a](EC ec, T value) {
+                        if (ec) {
+                            a.fail(ec);
+                        } else {
+                            a.fulfill(std::move(value));
+                        }
+                    },
+                    a.get_stop_token());
             },
-            a.get_stop_token());
-        return a;
+            loc);
     }
 };
 
 // ---------- Async<void> ----------
 template <> class Async<void> {
+    template <class U>
+    friend auto as_expected(Async<U> op)
+        -> net::awaitable<std::expected<U, EC>>;
+
     std::shared_ptr<State<void>> st_;
     explicit Async(std::shared_ptr<State<void>> st) : st_(std::move(st)) {}
 
@@ -1062,6 +995,26 @@ template <> class Async<void> {
                      std::source_location loc = std::source_location::current())
         -> Async<void> {
         return Async<void>(std::make_shared<State<void>>(ex, loc));
+    }
+
+    /// Create an operation whose producer starts on first terminal use.
+    template <class Initiator>
+    static auto
+    defer(net::any_io_executor executor, Initiator init,
+          std::source_location loc = std::source_location::current()) -> Async {
+        auto operation = make(std::move(executor), loc);
+        operation.st_->starter = [weak = std::weak_ptr(operation.st_),
+                                  init = std::move(init)]() mutable {
+            if (auto state = weak.lock()) {
+                Async result(std::move(state));
+                try {
+                    std::invoke(init, result);
+                } catch (...) {
+                    result.fail(std::current_exception());
+                }
+            }
+        };
+        return operation;
     }
 
     [[nodiscard]] auto get_executor() const -> net::any_io_executor {
@@ -1075,7 +1028,7 @@ template <> class Async<void> {
     void request_stop() { st_->stop_src.request_stop(); }
 
     void fulfill() const {
-        std::vector<std::function<void()>> cs;
+        std::vector<typename State<void>::Continuation> cs;
         {
             std::scoped_lock lk(st_->mx);
             if (st_->done) {
@@ -1085,13 +1038,11 @@ template <> class Async<void> {
             st_->result = std::monostate{};
             cs.swap(st_->conts);
         }
-        for (auto &c : cs) {
-            net::post(st_->ex, std::move(c));
-        }
+        detail::post_continuations(st_, std::move(cs));
     }
 
     void fail(EC ec) const {
-        std::vector<std::function<void()>> cs;
+        std::vector<typename State<void>::Continuation> cs;
         {
             std::scoped_lock lk(st_->mx);
             if (st_->done) {
@@ -1101,13 +1052,11 @@ template <> class Async<void> {
             st_->result = ec;
             cs.swap(st_->conts);
         }
-        for (auto &c : cs) {
-            net::post(st_->ex, std::move(c));
-        }
+        detail::post_continuations(st_, std::move(cs));
     }
 
     void fail(const std::exception_ptr &ep) const {
-        std::vector<std::function<void()>> cs;
+        std::vector<typename State<void>::Continuation> cs;
         {
             std::scoped_lock lk(st_->mx);
             if (st_->done) {
@@ -1117,9 +1066,7 @@ template <> class Async<void> {
             st_->result = ep;
             cs.swap(st_->conts);
         }
-        for (auto &c : cs) {
-            net::post(st_->ex, std::move(c));
-        }
+        detail::post_continuations(st_, std::move(cs));
     }
 
     // Lightweight non-owning handle to the shared state for void
@@ -1135,7 +1082,7 @@ template <> class Async<void> {
         void try_fail(const EC &ec) const noexcept {
             try {
                 if (auto s = wst.lock()) {
-                    std::vector<std::function<void()>> cs;
+                    std::vector<typename State<void>::Continuation> cs;
                     {
                         std::scoped_lock lk(s->mx);
                         if (s->done) {
@@ -1145,9 +1092,7 @@ template <> class Async<void> {
                         s->result = ec;
                         cs.swap(s->conts);
                     }
-                    for (auto &c : cs) {
-                        net::post(s->ex, std::move(c));
-                    }
+                    detail::post_continuations(s, std::move(cs));
                 }
             } catch (...) { // NOLINT
                 // EXCEPTION SAFETY FIX: Silently ignore exceptions in noexcept
@@ -1170,7 +1115,7 @@ template <> class Async<void> {
         void try_fail(const std::exception_ptr &ep) const noexcept {
             try {
                 if (auto s = wst.lock()) {
-                    std::vector<std::function<void()>> cs;
+                    std::vector<typename State<void>::Continuation> cs;
                     {
                         std::scoped_lock lk(s->mx);
                         if (s->done) {
@@ -1180,9 +1125,7 @@ template <> class Async<void> {
                         s->result = ep;
                         cs.swap(s->conts);
                     }
-                    for (auto &c : cs) {
-                        net::post(s->ex, std::move(c));
-                    }
+                    detail::post_continuations(s, std::move(cs));
                 }
             } catch (...) { // NOLINT
                 // Best-effort ignore
@@ -1191,7 +1134,7 @@ template <> class Async<void> {
         void try_fulfill() const noexcept {
             try {
                 if (auto s = wst.lock()) {
-                    std::vector<std::function<void()>> cs;
+                    std::vector<typename State<void>::Continuation> cs;
                     {
                         std::scoped_lock lk(s->mx);
                         if (s->done) {
@@ -1201,9 +1144,7 @@ template <> class Async<void> {
                         s->result = std::monostate{};
                         cs.swap(s->conts);
                     }
-                    for (auto &c : cs) {
-                        net::post(s->ex, std::move(c));
-                    }
+                    detail::post_continuations(s, std::move(cs));
                 }
             } catch (...) { // NOLINT
                 // EXCEPTION SAFETY FIX: Silently ignore exceptions in noexcept
@@ -1220,34 +1161,17 @@ template <> class Async<void> {
 
     using signature_t = void(boost::system::error_code);
 
-    // Setup cancellation propagation from handler's slot to this Async
-    template <class CancellationSlot>
-    void setup_cancellation_propagation(CancellationSlot &slot) const {
-        if (!slot.is_connected()) {
-            return;
-        }
-
-        slot.assign([weak = this->weak()](boost::asio::cancellation_type) {
-            weak.try_request_stop();
-        });
+    template <class Executor>
+    auto operator()(net::use_awaitable_t<Executor> token) const
+        -> net::awaitable<void, Executor> {
+        return detail::await_result(st_, weak(), token);
     }
 
-    // Create and attach the finally callback for void result type
-    template <class Handler>
-    void attach_void_completion_handler(
-        std::shared_ptr<Handler> handler_ptr, net::any_io_executor executor,
-        boost::asio::associated_allocator_t<Handler> allocator) const {
-
-        auto finally_cb = [sp = handler_ptr, ex = std::move(executor),
-                           alloc = allocator](
-                              std::optional<boost::system::error_code> ec,
-                              const std::exception_ptr &) mutable {
-            auto completion = make_void_completion_callback(sp, ec);
-            boost::asio::dispatch(
-                ex, boost::asio::bind_allocator(alloc, std::move(completion)));
-        };
-
-        this->finally(std::move(finally_cb));
+    template <class Allocator>
+    auto operator()(net::use_future_t<Allocator> token) const
+        -> std::future<void> {
+        return detail::initiate_result(st_, weak(),
+                                       token(detail::unpack_result<void>));
     }
 
 #if defined(BOOST_ASIO_HAS_CONCEPTS)
@@ -1256,467 +1180,414 @@ template <> class Async<void> {
     template <BOOST_ASIO_COMPLETION_TOKEN_FOR(signature_t) CompletionToken>
 #endif
     auto operator()(CompletionToken token) const {
-        // Signature depends on T: void(error_code) or void(error_code, T)
-
-        auto initiation = [self = *this]<class Handler>(Handler &&handler) {
-            using handler_t = std::decay_t<Handler>;
-
-            // Extract associated objects from handler
-            auto executor = boost::asio::get_associated_executor(
-                handler, boost::asio::system_executor());
-            auto allocator = boost::asio::get_associated_allocator(handler);
-            auto cancel_slot =
-                boost::asio::get_associated_cancellation_slot(handler);
-
-            // Wrap handler in shared_ptr for lambda capture
-            auto handler_ptr =
-                std::make_shared<handler_t>(std::forward<Handler>(handler));
-
-            // Setup cancellation propagation
-            self.setup_cancellation_propagation(cancel_slot);
-
-            self.attach_void_completion_handler(handler_ptr, executor,
-                                                allocator);
+        auto initiation = [self = *this](auto &&handler) {
+            detail::attach_token_completion(
+                self.st_, self.weak(),
+                std::forward<decltype(handler)>(handler));
         };
-
         return boost::asio::async_initiate<CompletionToken, signature_t>(
             initiation, token);
     }
 
-    // Adapt Async<void> into a boost::asio::awaitable<void>
-    auto operator()(std::source_location loc = std::source_location::current())
-        -> boost::asio::awaitable<void> {
-        auto asyncHandler = [this, loc](auto &&handler) mutable {
-            using handler_t = std::decay_t<decltype(handler)>;
-            auto sp = std::make_shared<handler_t>(
-                std::forward<decltype(handler)>(handler));
-            this->finally(
-                [sp, loc](std::optional<asyncx::EC> erc,
-                          const std::exception_ptr & /*ep*/) mutable {
-                    (void)loc; // Captured for GDB inspection (see CLAUDE.md
-                               // debugging section)
-                    if (!erc) {
-                        (*sp)(boost::system::error_code{});
-                    } else {
-                        (*sp)(*erc);
-                    }
-                },
-                loc);
-        };
-
-        co_await boost::asio::async_initiate<
-            decltype(boost::asio::use_awaitable),
-            void(boost::system::error_code)>(asyncHandler,
-                                             boost::asio::use_awaitable);
-        co_return;
+    auto
+    operator()(std::source_location = std::source_location::current()) const
+        -> net::awaitable<void> {
+        return detail::await_result(st_, weak());
     }
 
     template <class F>
     auto map(F f, std::source_location loc = std::source_location::current())
         -> Async<std::invoke_result_t<F>> {
         using U = std::invoke_result_t<F>;
-        auto next = Async<U>::make(st_->ex, loc);
-        auto cont = [st = st_, next, f = std::move(f), loc]() mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            if (std::holds_alternative<std::monostate>(st->result)) {
-                try {
-                    if constexpr (std::is_void_v<U>) {
-                        std::invoke(f);
-                        next.fulfill();
-                    } else {
-                        next.fulfill(std::invoke(f));
-                    }
-                } catch (...) {
-                    next.fail(std::current_exception());
-                }
-            } else if (auto *ec = std::get_if<EC>(&st->result)) {
-                next.fail(*ec);
-            } else {
-                next.fail(std::get<std::exception_ptr>(st->result));
-            }
-        };
-        try {
-            attach_or_run(std::move(cont));
-        } catch (...) {
-            // EXCEPTION SAFETY FIX: If attach_or_run throws (e.g., bad_alloc),
-            // fail next to prevent hang and notify caller of allocation
-            // failure.
-            next.fail(std::current_exception());
-        }
-        return next;
+        return Async<U>::defer(
+            st_->ex,
+            [source = *this, f = std::move(f)](Async<U> out) mutable {
+                detail::pipe_completion(
+                    source, out,
+                    [f = std::move(f)](Async<U> result, std::optional<EC> ec,
+                                       std::exception_ptr failure) mutable {
+                        if (ec || failure) {
+                            detail::forward_failure(result, ec, failure);
+                        } else if constexpr (std::is_void_v<U>) {
+                            std::invoke(f);
+                            result.fulfill();
+                        } else {
+                            result.fulfill(std::invoke(f));
+                        }
+                    });
+            },
+            loc);
     }
 
     template <class F>
     auto and_then(F f,
                   std::source_location loc = std::source_location::current())
-        -> decltype(std::invoke(f)) {
-        using R = decltype(std::invoke(f));
-        using U = typename R::value_type;
-
-        auto next = R::make(st_->ex, loc);
-        auto cont = [st = st_, next, f = std::move(f), loc]() mutable {
-            if (std::holds_alternative<std::monostate>(st->result)) {
-                try {
-                    auto nxt = std::invoke(f);
-                    if constexpr (std::is_void_v<U>) {
-                        nxt.finally([next, loc](std::optional<EC> ec,
-                                                std::exception_ptr ep) {
-                            (void)loc; // Captured for GDB inspection (see
-                                       // CLAUDE.md debugging section)
-                            if (!ec && !ep) {
-                                next.fulfill();
-                            } else if (ec) {
-                                next.fail(*ec);
-                            } else {
-                                next.fail(ep);
-                            }
-                        });
-                    } else {
-                        nxt.finally([next, loc](std::optional<U> v,
-                                                std::optional<EC> ec,
-                                                std::exception_ptr ep) {
-                            (void)loc; // Captured for GDB inspection (see
-                                       // CLAUDE.md debugging section)
-                            if (v) {
-                                next.fulfill(*v);
-                            } else if (ec) {
-                                next.fail(*ec);
-                            } else {
-                                next.fail(ep);
-                            }
-                        });
-                    }
-                } catch (...) {
-                    next.fail(std::current_exception());
-                }
-            } else if (auto *ec = std::get_if<EC>(&st->result)) {
-                next.fail(*ec);
-            } else {
-                next.fail(std::get<std::exception_ptr>(st->result));
-            }
-        };
-        try {
-            attach_or_run(std::move(cont));
-        } catch (...) {
-            // EXCEPTION SAFETY FIX: If attach_or_run throws (e.g., bad_alloc),
-            // fail next to prevent hang and notify caller of allocation
-            // failure.
-            next.fail(std::current_exception());
-        }
-        return next;
+        -> std::invoke_result_t<F> {
+        using R = std::invoke_result_t<F>;
+        return R::defer(
+            st_->ex,
+            [source = *this, f = std::move(f)](R out) mutable {
+                detail::pipe_completion(
+                    source, out,
+                    [f = std::move(f)](R result, std::optional<EC> ec,
+                                       std::exception_ptr failure) mutable {
+                        if (ec || failure) {
+                            detail::forward_failure(result, ec, failure);
+                        } else if (result.get_stop_token().stop_requested()) {
+                            result.fail(EC(net::error::operation_aborted));
+                        } else {
+                            detail::forward_result(std::invoke(f), result);
+                        }
+                    });
+            },
+            loc);
     }
 
     template <class F>
     auto recover(F f,
                  std::source_location loc = std::source_location::current())
-        -> Async<void> {
-        auto next = Async<void>::make(st_->ex, loc);
-        auto cont = [st = st_, next, f = std::move(f), loc]() mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            if (std::holds_alternative<std::monostate>(st->result)) {
-                next.fulfill();
-                return;
-            }
-            try {
-                (void)std::invoke(f);
-                next.fulfill();
-            } catch (...) {
-                next.fail(std::current_exception());
-            }
-        };
-        try {
-            attach_or_run(std::move(cont));
-        } catch (...) {
-            // EXCEPTION SAFETY FIX: If attach_or_run throws (e.g., bad_alloc),
-            // fail next to prevent hang and notify caller of allocation
-            // failure.
-            next.fail(std::current_exception());
-        }
-        return next;
+        -> Async {
+        return defer(
+            st_->ex,
+            [source = *this, f = std::move(f)](Async out) mutable {
+                detail::pipe_completion(
+                    source, out,
+                    [f = std::move(f)](Async result, std::optional<EC> ec,
+                                       std::exception_ptr failure) mutable {
+                        if (ec || failure) {
+                            std::invoke(f);
+                        }
+                        result.fulfill();
+                    });
+            },
+            loc);
     }
 
     template <class F>
-    void
-    finally(F f,
-            std::source_location loc = std::source_location::current()) const {
-        auto cont = [st = st_, f = std::move(f), loc]() mutable {
-            (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                       // section)
-            std::optional<EC> ec;
-            std::exception_ptr ep;
-
-            if (auto *pe = std::get_if<EC>(&st->result)) {
-                ec = *pe;
-            } else if (!std::holds_alternative<std::monostate>(st->result)) {
-                ep = std::get<std::exception_ptr>(st->result);
-            }
-            std::invoke(f, std::move(ec), ep);
-        };
-        attach_or_run(std::move(cont));
+    void finally(F f, const std::source_location & =
+                          std::source_location::current()) const {
+        detail::observe_result(
+            st_, [f = std::move(f)](bool, auto &&...result) mutable {
+                std::invoke(f, std::forward<decltype(result)>(result)...);
+            });
     }
 
-  private:
-    void attach_or_run(std::function<void()> c) const {
-        std::optional<std::function<void()>> run_inline;
-        {
-            std::scoped_lock lk(st_->mx);
-            if (!st_->done) {
-                st_->conts.push_back(std::move(c));
-            } else {
-                // CRITICAL FIX: Move continuation INSIDE the lock to prevent
-                // race where fulfill() could capture it from vector while we
-                // try to invoke it, causing double-execution.
-                run_inline = std::move(c);
-            }
-        }
-        if (run_inline) {
-            // If the state is already done, run the continuation inline to
-            // ensure composed combinators observe completion immediately
-            // and can cancel other operations deterministically.
-            std::invoke(std::move(*run_inline));
-        }
+    template <class U>
+    static auto
+    from_future(net::any_io_executor ex, std::future<U> future,
+                const std::shared_ptr<net::thread_pool> &pool = nullptr,
+                std::source_location loc = std::source_location::current())
+        -> Async<U> {
+        return detail::observe_future(std::move(ex), std::move(future), pool,
+                                      loc);
     }
 
-  public:
     template <class Initiator>
     static auto
     from_callback(const net::any_io_executor &ex, Initiator init,
                   std::source_location loc = std::source_location::current())
         -> Async<void> {
-        auto a = Async<void>::make(ex, loc);
-        init(
-            [a](EC ec) {
-                if (ec) {
-                    a.fail(ec);
-                } else {
-                    a.fulfill();
-                }
+        return defer(
+            ex,
+            [init = std::move(init)](Async a) mutable {
+                std::invoke(
+                    init,
+                    [a](EC ec) {
+                        if (ec) {
+                            a.fail(ec);
+                        } else {
+                            a.fulfill();
+                        }
+                    },
+                    a.get_stop_token());
             },
-            a.get_stop_token());
-        return a;
+            loc);
     }
 };
 
-// ---------- combinadores livres: all / race / timeout ----------
-template <class T>
-auto all(net::any_io_executor ex, std::vector<Async<T>> vs,
-         std::source_location loc = std::source_location::current())
-    -> Async<std::vector<T>> {
-    auto out = Async<std::vector<T>>::make(ex, loc);
-    auto ops = std::make_shared<std::vector<Async<T>>>(std::move(vs));
-    auto res = std::make_shared<std::vector<std::optional<T>>>(ops->size());
-    auto left =
-        std::make_shared<std::atomic<int>>(static_cast<int>(ops->size()));
-
-    if (ops->empty()) {
-        out.fulfill({});
-        return out;
+namespace detail {
+void release_on_blocking_pool(auto resource) noexcept {
+    try {
+        net::post(webdriver::global_thread_pool(),
+                  [resource = std::move(resource)] { (void)resource; });
+    } catch (...) {
+        // Ownership still releases the resource if posting fails.
     }
+}
 
-    // Propagate stop request on the composed Async to all children to make
-    // the combinator cancel-safe. Keep the registration alive until `out`
-    // completes by capturing the registration in an `out.finally` closure.
-    if (ops->size() > 0) {
-        auto token = out.get_stop_token();
-        if (token.stop_possible()) {
-            // allocate registration on heap so we can keep it alive across
-            // asynchronous callbacks; the registration will be destroyed when
-            // `out` completes.
-            auto reg =
-                std::make_shared<std::stop_callback<std::function<void()>>>(
-                    token, [ops]() {
-                        for (auto &o : *ops) {
-                            try {
-                                o.request_stop();
-                            } catch (...) { // NOLINT
-                                // Best-effort cancellation: if request_stop()
-                                // fails, continue trying to cancel other
-                                // operations. Failure here is non-critical
-                                // (operation may already be done).
-                            }
-                        }
-                    });
-            // hold reg until out completes
-            out.await();
+inline auto defer_pool_release(std::shared_ptr<net::thread_pool> pool)
+    -> std::shared_ptr<net::thread_pool> {
+    if (!pool) {
+        return {};
+    }
+    auto *executor_pool = pool.get();
+    return {executor_pool,
+            [owner = std::move(pool)](net::thread_pool *) mutable {
+                // The last owner can release on the injected pool's own worker.
+                release_on_blocking_pool(std::move(owner));
+            }};
+}
+
+template <class T> struct FutureInput {
+    std::future<T> future;
+    std::shared_ptr<net::thread_pool> pool;
+
+    static void dispose(FutureInput *input) noexcept {
+        std::unique_ptr<FutureInput> owner(input);
+        // The last reference to a running std::async future can wait.
+        try {
+            if (input->future.valid() &&
+                input->future.wait_for(std::chrono::seconds(0)) ==
+                    std::future_status::timeout) {
+                release_on_blocking_pool(std::move(owner));
+            }
+        } catch (...) {
+            // The owner still releases the inputs if readiness cannot be read.
         }
     }
+};
 
-    for (std::size_t i = 0; i < ops->size(); ++i) {
-        (*ops)[i].finally(
-            [out, res, left, ops, i](std::optional<T> v, std::optional<EC> ec,
-                                     const std::exception_ptr &ep) {
-                if (ec || ep) {
-                    // cancel remaining operations to avoid zombi work
-                    for (auto &o : *ops) {
-                        try {
-                            o.request_stop();
-                        } catch (...) { // NOLINT
-                            // Best-effort cancellation: if request_stop()
-                            // fails, continue trying to cancel other
-                            // operations. Failure here is non-critical
-                            // (operation may already be done).
-                        }
-                    }
-                    out.fail(ec ? *ec : EC{});
-                    return;
-                }
-                (*res)[i] = std::move(*v);
-                if (--(*left) == 0) {
-                    std::vector<T> vals;
-                    vals.reserve(res->size());
-                    for (auto &o : *res) {
-                        vals.push_back(std::move(*o));
-                    }
-                    out.fulfill(std::move(vals));
-                }
-            });
+template <class T> struct FutureCompletion {
+    struct Target {
+        Async<T> result;
+        net::executor_work_guard<net::any_io_executor> work;
+        std::shared_ptr<net::thread_pool> pool;
+    };
+
+    FutureCompletion(Async<T> result, std::shared_ptr<net::thread_pool> pool)
+        : target(Target{result, net::make_work_guard(result.get_executor()),
+                        std::move(pool)}) {}
+
+    auto take() -> std::optional<Target> {
+        std::scoped_lock lock(mutex);
+        return std::exchange(target, std::nullopt);
     }
 
-    return out;
+  private:
+    std::mutex mutex;
+    std::optional<Target> target;
+};
+
+template <class T>
+auto observe_future(net::any_io_executor executor, std::future<T> future,
+                    std::shared_ptr<net::thread_pool> pool,
+                    std::source_location loc) -> Async<T> {
+    using Input = FutureInput<T>;
+    auto input = std::unique_ptr<Input, decltype(&Input::dispose)>(
+        new Input{std::move(future), defer_pool_release(std::move(pool))},
+        &Input::dispose);
+    return Async<T>::defer(
+        std::move(executor),
+        [input = std::move(input)](Async<T> result) mutable {
+            const auto stop = result.get_stop_token();
+            const EC cancelled =
+                net::error::make_error_code(net::error::operation_aborted);
+            if (stop.stop_requested()) {
+                result.fail(cancelled);
+                return;
+            }
+
+            auto injected_pool = std::exchange(input->pool, {});
+            auto completion =
+                std::make_shared<FutureCompletion<T>>(result, injected_pool);
+            auto registration = std::make_shared<StopCallback>(
+                stop, [weak = std::weak_ptr(completion), cancelled] {
+                    if (auto active = weak.lock()) {
+                        if (auto target = active->take()) {
+                            target->result.fail(cancelled);
+                        }
+                    }
+                });
+            auto &workers = injected_pool ? *injected_pool
+                                          : webdriver::global_thread_pool();
+            net::post(
+                workers, [input = std::move(input), stop,
+                          completion = std::move(completion),
+                          registration = std::move(registration)]() mutable {
+                    (void)registration;
+                    if (stop.stop_requested()) {
+                        return;
+                    }
+                    auto deliver = [&](auto &&...values) {
+                        if (auto target = completion->take()) {
+                            try {
+                                target->result.fulfill(
+                                    std::forward<decltype(values)>(values)...);
+                            } catch (...) {
+                                target->result.fail(std::current_exception());
+                            }
+                        }
+                    };
+                    try {
+                        if constexpr (std::is_void_v<T>) {
+                            input->future.get();
+                            deliver();
+                        } else {
+                            deliver(input->future.get());
+                        }
+                    } catch (const boost::system::system_error &error) {
+                        if (auto target = completion->take()) {
+                            target->result.fail(error.code());
+                        }
+                    } catch (...) {
+                        if (auto target = completion->take()) {
+                            target->result.fail(std::current_exception());
+                        }
+                    }
+                });
+        },
+        loc);
+}
+
+template <class T> auto stop_group(const std::vector<Async<T>> &operations) {
+    std::vector<typename Async<T>::Weak> weak;
+    weak.reserve(operations.size());
+    for (const auto &operation : operations) {
+        weak.push_back(operation.weak());
+    }
+    return [weak = std::move(weak)] {
+        for (const auto &operation : weak) {
+            operation.try_request_stop();
+        }
+    };
+}
+} // namespace detail
+
+template <class T>
+auto all(net::any_io_executor ex, std::vector<Async<T>> operations,
+         std::source_location loc = std::source_location::current())
+    -> Async<std::vector<T>> {
+    using Result = Async<std::vector<T>>;
+    return Result::defer(
+        ex,
+        [operations = std::move(operations)](Result out) {
+            if (operations.empty()) {
+                out.fulfill({});
+                return;
+            }
+
+            auto stop = detail::stop_group(operations);
+            auto registration = std::make_shared<detail::StopCallback>(
+                out.get_stop_token(), stop);
+            auto values = std::make_shared<std::vector<std::optional<T>>>(
+                operations.size());
+            auto remaining =
+                std::make_shared<std::atomic_size_t>(operations.size());
+            for (std::size_t index = 0; index < operations.size(); ++index) {
+                operations[index].finally(
+                    [out, values, remaining, index, stop,
+                     registration](std::optional<T> value, std::optional<EC> ec,
+                                   std::exception_ptr failure) {
+                        if (!value) {
+                            stop();
+                            detail::forward_failure(out, ec, failure);
+                            return;
+                        }
+                        (*values)[index].emplace(std::move(*value));
+                        if (--*remaining == 0) {
+                            std::vector<T> result;
+                            result.reserve(values->size());
+                            for (auto &entry : *values) {
+                                result.push_back(std::move(*entry));
+                            }
+                            out.fulfill(std::move(result));
+                        }
+                    });
+            }
+        },
+        loc);
 }
 
 template <class T>
-auto race(net::any_io_executor ex, std::vector<Async<T>> vs,
+auto race(net::any_io_executor ex, std::vector<Async<T>> operations,
           std::source_location loc = std::source_location::current())
     -> Async<T> {
-    auto out = Async<T>::make(ex, loc);
-    auto done = std::make_shared<std::atomic_bool>(false);
-    auto ops = std::make_shared<std::vector<Async<T>>>(std::move(vs));
-
-    // Propagate cancellation from composed Async to children
-    if (ops->size() > 0) {
-        auto token = out.get_stop_token();
-        if (token.stop_possible()) {
-            auto reg =
-                std::make_shared<std::stop_callback<std::function<void()>>>(
-                    token, [ops]() {
-                        for (auto &o : *ops) {
-                            try {
-                                o.request_stop();
-                            } catch (...) { // NOLINT
-                                // Best-effort cancellation: if request_stop()
-                                // fails, continue trying to cancel other
-                                // operations. Failure here is non-critical
-                                // (operation may already be done).
-                            }
-                        }
-                    });
-            out.finally([reg](std::optional<T> /*v*/, std::optional<EC> /*ec*/,
-                              const std::exception_ptr & /*ep*/) {
-                // release registration
-            });
-        }
-    }
-
-    for (auto &a : *ops) {
-        a.finally([out, done, ops](std::optional<T> v, std::optional<EC> ec,
-                                   std::exception_ptr ep) {
-            if (done->exchange(true)) {
+    return Async<T>::defer(
+        ex,
+        [operations = std::move(operations)](Async<T> out) {
+            if (operations.empty()) {
+                out.fail(EC(net::error::invalid_argument));
                 return;
             }
-            // cancel all other operations to avoid extra work
-            for (auto &o : *ops) {
-                try {
-                    o.request_stop();
-                } catch (...) { // NOLINT
-                    // Best-effort cancellation: if request_stop() fails,
-                    // continue trying to cancel other operations. Failure
-                    // here is non-critical (operation may already be done).
-                }
-            }
-            if (v) {
-                out.fulfill(std::move(*v));
-            } else if (ec) {
-                out.fail(*ec);
-            } else {
-                out.fail(ep);
-            }
-        });
-    }
 
-    return out;
+            auto stop = detail::stop_group(operations);
+            auto registration = std::make_shared<detail::StopCallback>(
+                out.get_stop_token(), stop);
+            auto done = std::make_shared<std::atomic_bool>(false);
+            for (const auto &operation : operations) {
+                operation.finally([out, done, stop,
+                                   registration](std::optional<T> value,
+                                                 std::optional<EC> ec,
+                                                 std::exception_ptr failure) {
+                    if (done->exchange(true)) {
+                        return;
+                    }
+                    stop();
+                    if (value) {
+                        out.fulfill(std::move(*value));
+                    } else {
+                        detail::forward_failure(out, ec, failure);
+                    }
+                });
+            }
+        },
+        loc);
 }
 
 template <class T, class Rep, class Per>
-auto timeout(Async<T> inA, net::any_io_executor ex,
-             std::chrono::duration<Rep, Per> d,
+auto timeout(Async<T> operation, net::any_io_executor executor,
+             std::chrono::duration<Rep, Per> duration,
              std::source_location loc = std::source_location::current())
     -> Async<T> {
-    auto out = Async<T>::make(ex, loc);
-    auto done = std::make_shared<std::atomic_bool>(false);
-    auto timer = std::make_shared<net::steady_timer>(ex);
-    timer->expires_after(d);
-    // Weak handles to avoid prolonging lifetime unnecessarily
-    auto weak_in = inA.weak();
-    auto weak_out = out.weak();
-
-    // When the timer fires first -> fail with timeout
-    // Capture 'a' by value so we can request_stop() on it.
-    // propagate cancellation from composed Async to the child and timer
-    if (auto token = out.get_stop_token(); token.stop_possible()) {
-        auto reg = std::make_shared<std::stop_callback<std::function<void()>>>(
-            token, [weak_in, timer]() mutable {
-                try {
-                    weak_in.try_request_stop();
-                } catch (...) { // NOLINT
-                }
-                try {
-                    timer->cancel();
-                } catch (...) { // NOLINT
+    return Async<T>::defer(
+        executor,
+        [source = std::move(operation), duration](Async<T> out) {
+            auto strand = net::make_strand(out.get_executor());
+            auto timer = std::make_shared<net::steady_timer>(strand, duration);
+            auto done = std::make_shared<std::atomic_bool>(false);
+            auto weak = source.weak();
+            timer->async_wait([out, weak, done, timer](EC ec) {
+                if (!ec && !done->exchange(true)) {
+                    weak.try_request_stop();
+                    out.fail(EC(net::error::timed_out));
                 }
             });
-        out.finally([reg, timer](std::optional<T> /*v*/,
-                                 std::optional<EC> /*ec*/,
-                                 const std::exception_ptr & /*ep*/) {
-            // allow timer to be released
-            (void)reg;
-        });
-    }
 
-    timer->async_wait([weak_out, weak_in, done, timer, loc](EC ec) mutable {
-        (void)loc; // Captured for GDB inspection (see CLAUDE.md debugging
-                   // section)
-        if (done->exchange(true)) {
-            return;
-        }
-        if (!ec) {
-            // Signal stop to underlying op first
-            weak_in.try_request_stop();
-            // Abandon any remaining continuations of the underlying op to break
-            // potential retain cycles
-            weak_in.try_abandon();
-            // Fail composed op if still alive
-            weak_out.try_fail(make_error_code(boost::system::errc::timed_out));
-        } else {
-            // se foi cancelado por quem ganhou a corrida, ignoramos,
-            // mas se for outro erro do timer, propaga
-            if (ec != boost::system::errc::make_error_code(
-                          boost::system::errc::operation_canceled)) {
-                weak_out.try_fail(ec);
-            }
-        }
-    });
+            auto stop = std::make_shared<detail::StopCallback>(
+                out.get_stop_token(),
+                [weak, strand, timer, result = out.weak(), done] {
+                    weak.try_request_stop();
+                    if (!done->exchange(true)) {
+                        result.try_fail(EC(net::error::operation_aborted));
+                        net::post(strand, [timer] { timer->cancel(); });
+                    }
+                });
 
-    // Quando 'a' completa primeiro -> cancela o timer e propaga o resultado
-    inA.finally([weak_out, done, timer](std::optional<T> v,
-                                        std::optional<EC> ec,
-                                        std::exception_ptr ep) {
-        if (done->exchange(true)) {
-            return;
-        }
-        timer->cancel();
-        if (v) {
-            weak_out.try_fulfill(*v);
-        } else if (ec) {
-            weak_out.try_fail(*ec);
-        } else {
-            weak_out.try_fail(ep);
-        }
-    });
-
-    return out;
+            source.finally([out, strand, timer, done,
+                            stop](auto... completion) {
+                if (done->exchange(true)) {
+                    return;
+                }
+                net::post(strand, [timer] { timer->cancel(); });
+                if constexpr (std::is_void_v<T>) {
+                    auto [ec, failure] = std::tuple(std::move(completion)...);
+                    if (!ec && !failure) {
+                        out.fulfill();
+                    } else {
+                        detail::forward_failure(out, ec, failure);
+                    }
+                } else {
+                    auto [value, ec, failure] =
+                        std::tuple(std::move(completion)...);
+                    if (value) {
+                        out.fulfill(std::move(*value));
+                    } else {
+                        detail::forward_failure(out, ec, failure);
+                    }
+                }
+            });
+        },
+        loc);
 }
 
 inline auto value_on(const boost::asio::any_io_executor &ex,
@@ -1928,107 +1799,82 @@ auto zip(Async<T> first_async, Async<U> second_async,
         std::optional<U> v2; ///< Result from second operation
         bool done = false;   ///< Completion flag
     };
-    auto ex = first_async.get_executor();
-    auto out = Async<std::tuple<T, U>>::make(ex, loc);
-    auto state = std::make_shared<ZipState>();
-    // Propagate cancellation from composed Async to children (keep reg alive
-    // until out completes)
-    {
-        auto token = out.get_stop_token();
-        if (token.stop_possible()) {
-            auto reg =
-                std::make_shared<std::stop_callback<std::function<void()>>>(
-                    token, [first_async, second_async]() mutable {
-                        // Best-effort cancellation: ignore errors
-                        try {
-                            first_async.request_stop();
-                        } catch (...) { // NOLINT
-                            // intentionally ignored
+    auto executor = first_async.get_executor();
+    using Result = Async<std::tuple<T, U>>;
+    return Result::defer(
+        executor,
+        [first = std::move(first_async),
+         second = std::move(second_async)](Result out) {
+            auto state = std::make_shared<ZipState>();
+            auto cancel_pair = [first = first.weak(), second = second.weak()] {
+                first.try_request_stop();
+                second.try_request_stop();
+            };
+            auto stop = std::make_shared<detail::StopCallback>(
+                out.get_stop_token(), cancel_pair);
+            auto observe = [out, state, stop, cancel_pair](auto field) {
+                return [out, state, stop, cancel_pair,
+                        field](auto value, auto ec, auto failure) {
+                    std::optional<std::tuple<T, U>> result;
+                    {
+                        std::scoped_lock lock(state->mx);
+                        if (state->done) {
+                            return;
                         }
-                        try {
-                            second_async.request_stop();
-                        } catch (...) { // NOLINT
-                            // intentionally ignored
+                        if (value) {
+                            (state.get()->*field).emplace(std::move(*value));
+                            if (state->v1 && state->v2) {
+                                result.emplace(std::move(*state->v1),
+                                               std::move(*state->v2));
+                            }
                         }
-                    });
-            out.await(); // keep reg alive until out completes
-        }
-    }
-    first_async.finally([out, state, second_async](auto value_opt,
-                                                   auto error_code_opt,
-                                                   auto exception_ptr) mutable {
-        std::scoped_lock lock(state->mx);
-        if (error_code_opt || exception_ptr) {
-            // cancel the other operation to avoid wasted work
-            try {
-                second_async.request_stop();
-            } catch (...) { // NOLINT
-            }
-            out.fail(error_code_opt ? *error_code_opt : EC{});
-            return;
-        }
-        state->v1 = *value_opt; // keep local copy until both ready
-        if (state->v2 && !state->done) {
-            state->done = true;
-            out.fulfill(
-                std::make_tuple(std::move(*state->v1), std::move(*state->v2)));
-        }
-    });
-    second_async.finally([out, state, first_async](auto value_opt,
-                                                   auto error_code_opt,
-                                                   auto exception_ptr) mutable {
-        std::scoped_lock lock(state->mx);
-        if (error_code_opt || exception_ptr) {
-            try {
-                first_async.request_stop();
-            } catch (...) { // NOLINT
-            }
-            out.fail(error_code_opt ? *error_code_opt : EC{});
-            return;
-        }
-        state->v2 = *value_opt;
-        if (state->v1 && !state->done) {
-            state->done = true;
-            out.fulfill(
-                std::make_tuple(std::move(*state->v1), std::move(*state->v2)));
-        }
-    });
-    return out;
+                        state->done = !value || result.has_value();
+                    }
+                    if (!value) {
+                        cancel_pair();
+                        detail::forward_failure(out, ec, failure);
+                    } else if (result) {
+                        out.fulfill(std::move(*result));
+                    }
+                };
+            };
+            first.finally(observe(&ZipState::v1));
+            second.finally(observe(&ZipState::v2));
+        },
+        loc);
 }
 
 } // namespace asyncx
 namespace asyncx {
 template <class T> inline auto as_awaitable(Async<T> val) -> net::awaitable<T> {
-    // Capture by value to extend the shared state lifetime while awaited.
-    if constexpr (std::is_void_v<T>) {
-        return std::move(val)();
-    } else {
-        return std::move(val)(boost::asio::use_awaitable);
-    }
+    return val();
 }
 } // namespace asyncx
 
 namespace asyncx {
-// as_expected: adapt Async<T> -> awaitable<std::expected<T, EC>>
+// Preserve transport errors and map stored exceptions to operation_aborted.
 template <class T>
 inline auto as_expected(Async<T> op) -> net::awaitable<std::expected<T, EC>> {
+    auto completion =
+        co_await detail::initiate_result(op.st_, op.weak(), net::use_awaitable);
+    constexpr auto error_index = std::is_void_v<T> ? 0 : 1;
+    if (std::get<error_index + 1>(completion)) {
+        co_return std::unexpected(
+            net::error::make_error_code(net::error::operation_aborted));
+    }
+    if (const auto &error = std::get<error_index>(completion);
+        error && *error) {
+        co_return std::unexpected(*error);
+    }
     if constexpr (std::is_void_v<T>) {
-        auto tup =
-            co_await op(boost::asio::as_tuple(boost::asio::use_awaitable));
-        EC ec = std::get<0>(tup);
-        if (ec) {
-            co_return std::unexpected(ec);
-        }
         co_return std::expected<void, EC>{};
     } else {
-        auto tup =
-            co_await op(boost::asio::as_tuple(boost::asio::use_awaitable));
-        EC ec = std::get<0>(tup);
-        auto val = std::get<1>(tup);
-        if (ec) {
-            co_return std::unexpected(ec);
+        auto &value = std::get<0>(completion);
+        if (!value) {
+            co_return std::unexpected(
+                net::error::make_error_code(net::error::operation_aborted));
         }
-        co_return std::expected<T, EC>{std::in_place, std::move(val)};
+        co_return std::expected<T, EC>{std::in_place, std::move(*value)};
     }
 }
 
@@ -2038,23 +1884,14 @@ namespace outcome = BOOST_OUTCOME_V2_NAMESPACE;
 // as_result: adapt Async<T> -> awaitable<outcome::result<T, EC>>
 template <class T>
 inline auto as_result(Async<T> op) -> net::awaitable<outcome::result<T, EC>> {
+    auto result = co_await as_expected(std::move(op));
+    if (!result) {
+        co_return outcome::failure(result.error());
+    }
     if constexpr (std::is_void_v<T>) {
-        auto tup =
-            co_await op(boost::asio::as_tuple(boost::asio::use_awaitable));
-        EC ec = std::get<0>(tup);
-        if (ec) {
-            co_return outcome::failure(ec);
-        }
         co_return outcome::success();
     } else {
-        auto tup =
-            co_await op(boost::asio::as_tuple(boost::asio::use_awaitable));
-        EC ec = std::get<0>(tup);
-        auto val = std::get<1>(tup);
-        if (ec) {
-            co_return outcome::failure<T>(ec);
-        }
-        co_return outcome::success<T>(std::move(val));
+        co_return outcome::success(std::move(result).value());
     }
 }
 #endif

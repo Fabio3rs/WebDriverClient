@@ -45,7 +45,8 @@ struct PreloadScriptConfig {
     /**
      * @brief Optional arguments to pass to the preload script
      *
-     * Arguments are marshalled from C++ to JavaScript using LocalValue.
+     * Each LocalValue must have type "channel" and an object value with a
+     * string "channel" property.
      */
     std::optional<std::vector<types::script::LocalValue>> arguments;
 
@@ -342,7 +343,8 @@ struct NetworkConfiguration {
      * - default_cache: Normal browser caching behavior
      * - bypass: Force fresh fetches (useful for testing)
      *
-     * **Note**: Cache bypass requires enable_network_intercept = true
+     * The browser applies the policy to the session's browsing context and
+     * its descendant frames through network.setCacheBehavior.
      *
      * Default: default_cache
      */
@@ -354,11 +356,10 @@ struct NetworkConfiguration {
      * @brief Default authentication credentials
      *
      * When set, these credentials are automatically provided when
-     * authentication challenges are encountered. Requires intercepting
-     * AuthRequired phase.
-     *
-     * **Note**: Requires enable_network_intercept = true and
-     *           AuthRequired in intercept_phases
+     * authentication challenges are encountered. With interception enabled,
+     * this setting adds AuthRequired to the intercepted phases. A configured
+     * authentication callback under the Custom policy supplies the decision
+     * for that phase.
      *
      * @example
      * @code
@@ -439,6 +440,7 @@ struct AutomationSessionConfig {
      *
      * When true, browser runs without visible window.
      * Useful for CI/CD environments and automated testing.
+     * An explicit headless argument in browser_args selects the Chrome mode.
      */
     bool headless{true};
 
@@ -473,26 +475,32 @@ struct AutomationSessionConfig {
      * - throw_on_script_exception: JavaScript errors throw C++ exceptions
      * - return_outcome: JavaScript errors captured in ScriptEvalOutcome
      *
-     * Individual evaluate() calls can override this default.
+     * Applies to evaluate_outcome(), evaluate_as_outcome(), and
+     * make_function() when the call does not specify a policy.
      */
     script::script_eval_policy default_script_policy{
         script::script_eval_policy::throw_on_script_exception};
 
     /**
-     * @brief Timeout for pending async operations during cleanup
+     * @brief Timeout for waiting on pending async operations
      *
-     * When AutomationSession is destroyed or encounters an error,
-     * it waits up to this duration for pending operations to complete.
+     * A successful workflow waits up to this duration for pending operations.
+     * Shutdown cancels outstanding commands and uses this timeout when
+     * waiting for remaining operations.
      *
      * Default: 5000ms (5 seconds)
      */
-    std::chrono::milliseconds pending_operations_timeout{5000};
+    static constexpr std::chrono::milliseconds
+        default_pending_operations_timeout{5000};
+    std::chrono::milliseconds pending_operations_timeout{
+        default_pending_operations_timeout};
 
     /**
      * @brief Optional retry policy for failed operations
      *
-     * When set, operations that fail with transient errors are automatically
-     * retried according to the policy (exponential backoff, max attempts, etc).
+     * Retries timed-out context tree queries, node lookups, and screenshots
+     * using exponential backoff. The attempt limit includes the initial call.
+     * Cancellation ends an active attempt or the wait before a retry.
      *
      * @see resilience::RetryPolicy::exponential() for common presets
      */
@@ -532,11 +540,8 @@ struct AutomationSessionConfig {
      * creating its own. Useful for sharing event loops across multiple
      * sessions.
      *
-     * **CRITICAL**: User must ensure io_context outlives AutomationSession.
-     * Use std::reference_wrapper to make ownership semantics explicit.
-     *
-     * @warning Experimental feature. Strand safety and lifecycle management
-     *          need careful consideration.
+     * The caller must keep the context alive and run it on a separate
+     * thread through the last workflow and cleanup.
      */
     std::optional<std::reference_wrapper<boost::asio::io_context>>
         external_io_context;

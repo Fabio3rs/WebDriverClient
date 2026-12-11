@@ -46,6 +46,12 @@ namespace bidi {
 // Type aliases for convenience
 template <typename T> using Task = asyncx::Async<T>;
 
+class ConnectionBuilder;
+class SessionGuard;
+namespace resilience {
+struct RetryPolicy;
+}
+
 // High-level BiDi client with monadic/async API
 class Client : public std::enable_shared_from_this<Client> {
   public:
@@ -53,6 +59,9 @@ class Client : public std::enable_shared_from_this<Client> {
 
     // Create client with existing BiDi session
     explicit Client(std::shared_ptr<core::BiDiSession> session);
+    ~Client() noexcept;
+    Client(const Client &) = delete;
+    auto operator=(const Client &) -> Client & = delete;
 
     // Factory: connect to BiDi WebSocket directly
     static auto
@@ -60,7 +69,9 @@ class Client : public std::enable_shared_from_this<Client> {
             std::source_location loc = std::source_location::current())
         -> Task<Ptr>;
 
-    // Generic zero-overhead async_send (CompletionToken based)
+    // Generic command with an Asio completion token. An invalid response
+    // envelope reports protocol_error; other command failures report io_error.
+    // Cancellation and timeout have their own Asio error codes.
     template <class CompletionToken>
     auto async_send(std::string_view method, boost::json::object params,
                     CompletionToken &&token);
@@ -404,26 +415,25 @@ class Client : public std::enable_shared_from_this<Client> {
     class Subscription {
       public:
         Subscription() = default;
-        ~Subscription() noexcept;
+        ~Subscription() noexcept = default;
 
         // Move-only
-        Subscription(Subscription &&other) noexcept;
-        auto operator=(Subscription &&other) noexcept -> Subscription &;
+        Subscription(Subscription &&) noexcept = default;
+        auto operator=(Subscription &&) noexcept -> Subscription & = default;
         Subscription(const Subscription &) = delete;
         auto operator=(const Subscription &) -> Subscription & = delete;
 
         // Check if subscription is active
         [[nodiscard]] auto is_active() const -> bool {
-            return !events_.empty();
+            return subscription_.is_active();
         }
 
       private:
         friend class Client;
-        Subscription(std::weak_ptr<Client> client,
-                     std::vector<std::string> events);
+        explicit Subscription(core::BiDiSession::Subscription subscription)
+            : subscription_(std::move(subscription)) {}
 
-        std::weak_ptr<Client> client_;
-        std::vector<std::string> events_;
+        core::BiDiSession::Subscription subscription_;
     };
 
     // Subscribe to events with RAII cleanup
@@ -519,39 +529,93 @@ class Client : public std::enable_shared_from_this<Client> {
     void disconnect() noexcept;
 
   private:
-    std::shared_ptr<core::BiDiSession> session_;
+    static auto command_error(const core::ParsedResponse &response) noexcept
+        -> boost::system::error_code;
 
-    // Internal: unsubscribe events
-    void unsubscribe_events(
-        const std::vector<std::string> &events,
-        const std::source_location &loc = std::source_location::current());
+    friend class AutomationSession;
+    friend class ConnectionBuilder;
+    friend class NetworkInterceptHandler;
+
+    auto cleanup_command(std::string_view method, boost::json::object params,
+                         ErrorCode already_gone,
+                         const std::source_location &loc) -> Task<void>;
+    auto network_resolution(
+        std::string_view method, boost::json::object params,
+        const std::source_location &loc,
+        std::optional<std::chrono::steady_clock::time_point> deadline = {})
+        -> Task<void>;
+    auto network_auth_resolution(
+        types::network::RequestId request_id, types::network::AuthAction action,
+        std::optional<types::network::AuthCredentials> credentials,
+        const std::source_location &loc,
+        std::optional<std::chrono::steady_clock::time_point> deadline = {})
+        -> Task<void>;
+    auto call_function_command(boost::json::object params,
+                               script::script_eval_policy policy,
+                               std::chrono::milliseconds timeout,
+                               const std::source_location &loc)
+        -> Task<script::ScriptEvalOutcome>;
+    void apply_script_defaults(boost::json::object &params) const;
+    template <class T, class Decode>
+    auto request_read(std::string_view method,
+                      const boost::json::object &params, Decode decode,
+                      std::source_location loc) const -> Task<T>;
+
+    const std::shared_ptr<core::BiDiSession> session_;
+    std::shared_ptr<SessionGuard> http_session_;
+    std::shared_ptr<const resilience::RetryPolicy> retry_policy_;
+    std::optional<types::script::ResultOwnership> default_script_ownership_;
+    std::optional<types::script::SerializationOptions> default_serialization_;
+    std::optional<types::browsing_context::ImageFormat>
+        default_screenshot_format_;
 };
 
-// Inline template implementation
 template <class CompletionToken>
 auto Client::async_send(std::string_view method, boost::json::object params,
                         CompletionToken &&token) {
-    using handler_sig = void(boost::system::error_code, boost::json::object);
-    return boost::asio::async_initiate<CompletionToken, handler_sig>(
-        [self = shared_from_this(), method,
-         params = std::move(params)](auto completion_handler) mutable {
-            // Wrap completion_handler in shared_ptr to ensure copyable functor
-            auto handler_wrapper =
-                std::make_shared<decltype(completion_handler)>(
-                    std::move(completion_handler));
-            self->session_->send_command(
-                std::string(method), params,
-                [handler_wrapper](
-                    const core::ParsedResponse &response) mutable {
-                    auto &completion_ref = *handler_wrapper;
-                    if (!response.is_success) {
-                        boost::system::error_code ec = make_error_code(
-                            boost::system::errc::operation_canceled);
-                        completion_ref(ec, boost::json::object{});
-                    } else {
-                        completion_ref({}, response.result);
+    namespace net = boost::asio;
+    using Signature = void(boost::system::error_code, boost::json::object);
+    return net::async_initiate<CompletionToken, Signature>(
+        [session = session_, method = std::string(method),
+         params = boost::json::object(std::move(params),
+                                      boost::json::storage_ptr{})](
+            auto handler) mutable {
+            auto executor =
+                net::get_associated_executor(handler, session->get_executor());
+            auto allocator = net::get_associated_allocator(handler);
+            auto slot = net::get_associated_cancellation_slot(handler);
+            std::stop_source stop;
+            if (slot.is_connected()) {
+                slot.assign([stop](net::cancellation_type type) mutable {
+                    if (type != net::cancellation_type::none) {
+                        stop.request_stop();
                     }
                 });
+            }
+
+            auto completion =
+                std::make_shared<decltype(handler)>(std::move(handler));
+            session->queue_command(
+                std::move(method), std::move(params),
+                [completion, work = net::make_work_guard(executor), allocator,
+                 slot](core::ParsedResponse response) mutable {
+                    boost::system::error_code ec;
+                    if (!response.is_success) {
+                        ec = command_error(response);
+                    }
+                    net::post(
+                        work.get_executor(),
+                        net::bind_allocator(
+                            allocator,
+                            [completion, slot, ec,
+                             result = std::move(response.result)]() mutable {
+                                slot.clear();
+                                std::move (*completion)(ec, std::move(result));
+                            }));
+                    work.reset();
+                },
+                core::BiDiSession::kDefaultTimeout,
+                std::source_location::current(), stop.get_token(), false);
         },
         token);
 }

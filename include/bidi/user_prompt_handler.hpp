@@ -269,7 +269,8 @@ class UserPromptHandler {
     /**
      * @brief Update policy configuration at runtime
      *
-     * Thread-safe: config updates are serialized via strand.
+     * Thread-safe. Each prompt uses the policy snapshot loaded when it is
+     * handled.
      *
      * @param new_config New policy configuration to apply
      *
@@ -278,9 +279,7 @@ class UserPromptHandler {
      * handler.set_policy(UserPromptHandlerConfig::dismiss_all());
      * @endcode
      */
-    void set_policy(UserPromptHandlerConfig new_config) {
-        config_ = std::move(new_config);
-    }
+    void set_policy(UserPromptHandlerConfig new_config);
 
     /**
      * @brief Check if subscription is active
@@ -297,84 +296,19 @@ class UserPromptHandler {
      *
      * @param client Shared pointer to Client
      * @param config Policy configuration
-     * @param subscription RAII subscription handle (Client::Subscription)
      */
     UserPromptHandler(std::shared_ptr<Client> client,
-                      UserPromptHandlerConfig config,
-                      Client::Subscription subscription);
+                      UserPromptHandlerConfig config);
 
-    /**
-     * @brief Internal: apply policy to opened prompt
-     *
-     * Zero-cost policy dispatch via switch statement (no virtual calls).
-     * Uses fire-and-forget pattern via .finally() for async prompt handling.
-     *
-     * @param params Strongly-typed prompt opened parameters
-     *
-     * Policy behavior:
-     * - AcceptAll: Sends handleUserPrompt with accept=true
-     * - DismissAll: Sends handleUserPrompt with accept=false
-     * - IgnoreAll: No-op (manual handling required)
-     * - Custom: Invokes callback, sends resolution if provided
-     *
-     * @see ES.28 - Use switch for enums (exhaustive handling)
-     */
-    void handle_prompt(
-        const types::browsing_context::UserPromptOpenedParameters &params);
-
-    /**
-     * @brief Internal: handle userPromptClosed event
-     *
-     * Logs prompt closure for observability and metrics.
-     *
-     * @param params Strongly-typed prompt closed event parameters
-     */
-    void on_prompt_closed(
-        const types::browsing_context::UserPromptClosedParameters &params);
-
-    /**
-     * @brief Helper: Create event handler callback for userPromptOpened
-     *
-     * Reduces cognitive complexity by extracting lambda logic.
-     *
-     * @param weak_handler Weak pointer to handler instance
-     * @return Event handler callback
-     */
+    struct State;
     [[nodiscard]] static auto
-    make_opened_event_callback(std::weak_ptr<UserPromptHandler> weak_handler)
+    make_opened_event_callback(std::weak_ptr<State> state)
+        -> std::function<void(const boost::json::object &)>;
+    [[nodiscard]] static auto
+    make_closed_event_callback(std::weak_ptr<State> state)
         -> std::function<void(const boost::json::object &)>;
 
-    /**
-     * @brief Helper: Create event handler callback for userPromptClosed
-     *
-     * Reduces cognitive complexity by extracting lambda logic.
-     *
-     * @param weak_handler Weak pointer to handler instance
-     * @return Event handler callback
-     */
-    [[nodiscard]] static auto
-    make_closed_event_callback(std::weak_ptr<UserPromptHandler> weak_handler)
-        -> std::function<void(const boost::json::object &)>;
-
-    /**
-     * @brief Helper: Register event handler as Task (wraps awaitable)
-     *
-     * Converts Client::set_event_handler (awaitable) to Task for composition.
-     *
-     * @param client Client instance
-     * @param event_name Event identifier (from bidi::ids::events)
-     * @param callback Event handler callback
-     * @return Task that completes when handler is registered
-     */
-    [[nodiscard]] static auto register_event_as_task(
-        std::shared_ptr<Client> client, std::string_view event_name,
-        std::function<void(const boost::json::object &)> callback)
-        -> Task<void>;
-
-    std::shared_ptr<Client> client_;    ///< Client reference (shared ownership)
-    UserPromptHandlerConfig config_{};  ///< Current policy configuration
-    Client::Subscription subscription_; ///< RAII subscription handle
-
+    std::shared_ptr<State> state_;
     std::shared_ptr<bidi::core::BiDiSession::Subscription> opened_subscription_;
     std::shared_ptr<bidi::core::BiDiSession::Subscription> closed_subscription_;
 };

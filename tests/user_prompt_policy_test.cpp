@@ -6,6 +6,186 @@ using namespace bidi;
 using namespace bidi::types::browsing_context;
 using namespace bidi::types::session;
 
+namespace {
+
+class PromptLifecycle : public testing::Test {
+  protected:
+    using Complete =
+        std::function<void(bool, const boost::json::object &,
+                           const std::string &, const std::string &)>;
+
+    boost::asio::io_context io;
+    std::shared_ptr<core::BiDiSession> session =
+        std::make_shared<core::BiDiSession>(
+            std::make_shared<core::WebSocketClient>(io));
+    std::shared_ptr<Client> client = std::make_shared<Client>(session);
+    std::vector<std::string> subscriptions;
+    std::vector<std::string> removed;
+    std::string rejected_event;
+    bool hold_opened = false;
+    Complete confirm_opened;
+
+    PromptLifecycle() {
+        session->set_transport_sender([this](const std::string &method,
+                                             const boost::json::object &params,
+                                             std::chrono::milliseconds,
+                                             auto complete) {
+            if (method == "session.subscribe") {
+                for (const auto &event : params.at("events").as_array()) {
+                    subscriptions.emplace_back(event.as_string());
+                    if (subscriptions.back() == rejected_event) {
+                        complete(false, {}, "invalid argument",
+                                 "fixture rejected subscription");
+                        return;
+                    }
+                }
+                if (hold_opened && subscriptions.back() ==
+                                       "browsingContext.userPromptOpened") {
+                    confirm_opened = std::move(complete);
+                    return;
+                }
+                complete(true, {{"subscription", subscriptions.back()}}, "",
+                         "");
+            } else {
+                EXPECT_EQ(method, "session.unsubscribe");
+                for (const auto &id : params.at("subscriptions").as_array()) {
+                    removed.emplace_back(id.as_string());
+                }
+                complete(true, {}, "", "");
+            }
+        });
+    }
+
+    void run() {
+        io.restart();
+        io.run();
+    }
+
+    void emit_opened() {
+        session->test_inject_message(
+            R"({"type":"event","method":"browsingContext.userPromptOpened","params":{"context":"ctx","handler":"ignore","message":"Hi","type":"alert"}})");
+    }
+};
+
+TEST_F(PromptLifecycle, CreationStartsOnlyWhenMaterialized) {
+    auto future = [&] {
+        auto task = bidi::UserPromptHandler::create(client);
+        run();
+        EXPECT_TRUE(subscriptions.empty());
+        return task.as_boost_future();
+    }();
+
+    run();
+    auto handler = future.get();
+    EXPECT_TRUE(handler->is_active());
+    EXPECT_EQ(subscriptions.size(), 2U);
+    handler.reset();
+    run();
+    EXPECT_EQ(removed.size(), 2U);
+}
+
+TEST_F(PromptLifecycle, CancellationBeforeStartDoesNotSubscribe) {
+    auto task = bidi::UserPromptHandler::create(client);
+    task.request_stop();
+    auto future = task.as_boost_future();
+    run();
+    EXPECT_THROW(future.get(), std::exception);
+    EXPECT_TRUE(subscriptions.empty());
+}
+
+TEST_F(PromptLifecycle, FailedOpenedSubscriptionReleasesClosedSubscription) {
+    rejected_event = "browsingContext.userPromptOpened";
+    auto future = bidi::UserPromptHandler::create(client).as_boost_future();
+    run();
+    EXPECT_THROW(future.get(), std::exception);
+    EXPECT_EQ(removed,
+              std::vector<std::string>{"browsingContext.userPromptClosed"});
+}
+
+TEST_F(PromptLifecycle, CancellationRollsBackLateSubscriptionConfirmation) {
+    hold_opened = true;
+    auto task = bidi::UserPromptHandler::create(client);
+    auto future = task.as_boost_future();
+    io.poll();
+    ASSERT_TRUE(confirm_opened);
+
+    task.request_stop();
+    io.poll();
+    EXPECT_EQ(removed,
+              std::vector<std::string>{"browsingContext.userPromptClosed"});
+    confirm_opened(true, {{"subscription", "opened-id"}}, "", "");
+    run();
+    EXPECT_THROW(future.get(), std::exception);
+    EXPECT_EQ(removed, (std::vector<std::string>{
+                           "browsingContext.userPromptClosed", "opened-id"}));
+}
+
+TEST_F(PromptLifecycle, QueuedEventDoesNotKeepHandlerAlive) {
+    int callbacks = 0;
+    auto config = UserPromptHandlerConfig::custom(
+        [&callbacks](const auto &) -> std::optional<UserPromptResolution> {
+            ++callbacks;
+            return std::nullopt;
+        });
+    auto future = bidi::UserPromptHandler::create(client, std::move(config))
+                      .as_boost_future();
+    run();
+    auto handler = future.get();
+    const auto weak = std::weak_ptr(handler);
+    boost::asio::post(session->get_executor(), [&] {
+        emit_opened();
+        handler.reset();
+        EXPECT_TRUE(weak.expired());
+    });
+    run();
+    EXPECT_EQ(callbacks, 0);
+}
+
+TEST_F(PromptLifecycle, CustomCallbackCanReplaceItsOwnPolicy) {
+    auto future = bidi::UserPromptHandler::create(
+                      client, UserPromptHandlerConfig::ignore_all())
+                      .as_boost_future();
+    run();
+    auto handler = future.get();
+    auto calls = std::make_shared<int>(0);
+    handler->set_policy(UserPromptHandlerConfig::custom(
+        [calls,
+         &handler](const auto &params) -> std::optional<UserPromptResolution> {
+            handler->set_policy(UserPromptHandlerConfig::ignore_all());
+            EXPECT_EQ(params.context, "ctx");
+            ++*calls;
+            return std::nullopt;
+        }));
+
+    boost::asio::post(session->get_executor(), [&] {
+        emit_opened();
+        emit_opened();
+    });
+    run();
+    EXPECT_EQ(*calls, 1);
+}
+
+TEST_F(PromptLifecycle, MovingHandlerPreservesItsRegisteredCallback) {
+    int callbacks = 0;
+    auto config = UserPromptHandlerConfig::custom(
+        [&callbacks](const auto &) -> std::optional<UserPromptResolution> {
+            ++callbacks;
+            return std::nullopt;
+        });
+    auto future = bidi::UserPromptHandler::create(client, std::move(config))
+                      .as_boost_future();
+    run();
+    auto handler = future.get();
+    bidi::UserPromptHandler moved(std::move(*handler));
+    handler.reset();
+    EXPECT_TRUE(moved.is_active());
+    boost::asio::post(session->get_executor(), [&] { emit_opened(); });
+    run();
+    EXPECT_EQ(callbacks, 1);
+}
+
+} // namespace
+
 // ======================== UserPromptHandlerConfig Tests
 // ========================
 

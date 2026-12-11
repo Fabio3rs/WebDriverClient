@@ -19,25 +19,33 @@ operations and callbacks they protect.
 
 ## Normal shutdown
 
-`run()` completes the user workflow, waits up to the configured
-pending-operation timeout, and then releases BiDi resources. Destruction is a
-final safety net and must not throw.
+`run()` completes the user workflow and waits up to the configured
+pending-operation timeout. The BiDi connection and browsing context are reused
+by subsequent successful workflows. Commands that outlast the wait stay active
+until they complete or are cancelled.
 
-The effective order is:
+Explicit cleanup and destruction release resources in this order.
 
-1. finish or time out the pending-operation wait;
-2. remove configured handlers and subscriptions;
-3. disconnect and release the BiDi client;
-4. stop the `io_context` and join its threads;
-5. end the HTTP WebDriver session.
+1. Reject new commands and cancel outstanding ordinary commands.
+2. Remove configured interceptors and release preload scripts and context state.
+3. Remove subscriptions and close the BiDi WebSocket.
+4. Release the executor runner, stopping and joining its workers when owned.
+5. End the owned HTTP WebDriver session.
 
 This order keeps the executor and browser session available while asynchronous
-cleanup still needs them.
+cleanup still needs them. When destruction starts on the session's executor,
+the shutdown worker coordinates cleanup and joins owned I/O workers. A borrowed
+`io_context` stays under the caller's control and must remain running until
+cleanup finishes.
+If a caller retains a `Client` or `BiDiSession` handle, the owned context
+allocation remains available for destruction of that handle and its transport
+after the I/O threads have joined.
 
 ## Failure paths
 
-Workflow exceptions are preserved and rethrown after the asynchronous wait and
-cleanup attempt. Cleanup code logs failures but destructors remain `noexcept`.
+Workflow exceptions are preserved and rethrown after BiDi cleanup. A later
+`run()` reconnects through the existing HTTP session. Cleanup code logs
+failures, and destructors remain `noexcept`.
 Timeout and cancellation paths must remove their pending handler and cancel the
 associated timer so a late response cannot complete an abandoned operation.
 

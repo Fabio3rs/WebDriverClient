@@ -9,9 +9,11 @@
 #pragma once
 #ifndef CURL_RAII_HPP
 #define CURL_RAII_HPP
+#include <chrono>
 #include <curl/curl.h>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -90,7 +92,13 @@ class CurlRAII {
      * @return curlraii_t object
      */
     static auto make_curl_easy() -> curlraii_t {
-        return curlraii_t(curl_easy_init());
+        static_cast<void>(instance());
+        curlraii_t curl(curl_easy_init());
+        if (!curl) {
+            throw std::runtime_error("curl_easy_init failed");
+        }
+        curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+        return curl;
     }
 
     /**
@@ -126,11 +134,13 @@ class CurlRAII {
      */
     static auto instance() -> CurlRAII &;
 
-    static auto postJson(const std::string &url, const std::string &json)
+    static auto postJson(const std::string &url, const std::string &json,
+                         std::chrono::milliseconds timeout = {})
         -> curlCallBack;
 
     static auto request(const std::string &httpVerb, const std::string &url,
-                        const std::string &body = "") -> curlCallBack;
+                        const std::string &body = "",
+                        std::chrono::milliseconds timeout = {}) -> curlCallBack;
 };
 
 #endif

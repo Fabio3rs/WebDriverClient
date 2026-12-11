@@ -91,8 +91,7 @@ is_script_exception_result(const boost::json::object &result) noexcept -> bool;
 
 // Internal API: parse ScriptExceptionDetails from a result whose type ==
 // "exception"
-[[nodiscard]] auto
-parse_script_exception(const boost::json::object &result) noexcept
+[[nodiscard]] auto parse_script_exception(const boost::json::object &result)
     -> ScriptExceptionDetails;
 
 // Internal helper structure used by the evaluate overload to apply policy.
@@ -104,7 +103,7 @@ struct PolicyApplicationResult {
 };
 
 [[nodiscard]] auto apply_policy(const core::ParsedResponse &response,
-                                script_eval_policy policy) noexcept
+                                script_eval_policy policy)
     -> PolicyApplicationResult;
 
 } // namespace bidi::script

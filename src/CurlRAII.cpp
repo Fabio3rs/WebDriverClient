@@ -7,8 +7,23 @@
  *
  */
 #include "CurlRAII.hpp"
+#include <algorithm>
+#include <limits>
 
-CurlRAII::CurlRAII() { curl_global_init(CURL_GLOBAL_DEFAULT); }
+namespace {
+auto timeout_ms(std::chrono::milliseconds timeout) -> long {
+    return static_cast<long>(std::clamp<std::chrono::milliseconds::rep>(
+        timeout.count(), 0, std::numeric_limits<long>::max()));
+}
+} // namespace
+
+CurlRAII::CurlRAII() {
+    if (auto result = curl_global_init(CURL_GLOBAL_DEFAULT);
+        result != CURLE_OK) {
+        throw std::runtime_error(std::string("curl_global_init failed: ") +
+                                 curl_easy_strerror(result));
+    }
+}
 
 CurlRAII::~CurlRAII() {
     try {
@@ -26,13 +41,14 @@ auto CurlRAII::instance() -> CurlRAII & {
     return inst;
 }
 
-auto CurlRAII::postJson(const std::string &url, const std::string &json)
-    -> curlCallBack {
+auto CurlRAII::postJson(const std::string &url, const std::string &json,
+                        std::chrono::milliseconds timeout) -> curlCallBack {
 
     curlCallBack result;
     curlraii_t curl = make_curl_easy();
 
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, timeout_ms(timeout));
     curl_easy_setopt(curl.get(), CURLOPT_POST, 1);
     curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, json.c_str());
 
@@ -57,11 +73,13 @@ auto CurlRAII::postJson(const std::string &url, const std::string &json)
 }
 
 auto CurlRAII::request(const std::string &httpVerb, const std::string &url,
-                       const std::string &body) -> curlCallBack {
+                       const std::string &body,
+                       std::chrono::milliseconds timeout) -> curlCallBack {
     curlCallBack result;
     curlraii_t curl = make_curl_easy();
 
     curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, timeout_ms(timeout));
     curl_easy_setopt(curl.get(), CURLOPT_CUSTOMREQUEST, httpVerb.c_str());
 
     if (!body.empty()) {

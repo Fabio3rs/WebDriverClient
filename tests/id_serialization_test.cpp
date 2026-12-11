@@ -34,26 +34,26 @@ TEST(ParseResponse, SafeId) {
     EXPECT_TRUE(is_id_safe(parsed->id));
 }
 
-TEST(ParseResponse, UnsafeId) {
-    const auto id = MAX_SAFE_ID + 1ULL;
-    // Serialize via core::build_command which should emit id as string
-    const auto payload = build_command(id, "dummy.method", {});
+TEST(ParseResponse, RejectsIdsOutsideJsUint) {
+    EXPECT_THROW((void)build_command(MAX_SAFE_ID + 1, "dummy.method", {}),
+                 std::out_of_range);
+    EXPECT_FALSE(parse_response(
+        R"({"id":9007199254740992,"type":"success","result":{}})"));
+    EXPECT_FALSE(parse_response(R"({"id":"1","type":"success","result":{}})"));
+    EXPECT_FALSE(parse_response(R"({"id":1.0,"type":"success","result":{}})"));
+}
 
-    auto parsed_val = boost::json::parse(payload);
-    ASSERT_TRUE(parsed_val.is_object());
-    auto &obj = parsed_val.as_object();
-    // id should be string when unsafe
-    ASSERT_TRUE(obj["id"].is_string());
+TEST(ParseResponse, DistinguishesZeroFromNullErrorId) {
+    auto error = parse_response(
+        R"({"id":null,"type":"error","error":"invalid argument","message":"bad"})");
+    ASSERT_TRUE(error);
+    EXPECT_FALSE(error->has_id);
+    EXPECT_EQ(error->error_code_raw, "invalid argument");
 
-    // Now craft response payload using string id to simulate receiver behavior
-    boost::json::object resp;
-    resp["id"] = std::to_string(id);
-    resp["type"] = "success";
-    resp["result"] = boost::json::object{};
-    const auto resp_payload = boost::json::serialize(resp);
-    auto parsed = parse_response(resp_payload);
-    // parse_response should accept string-encoded id and parse it into id_type
-    ASSERT_TRUE(parsed.has_value());
-    EXPECT_EQ(parsed->id, id);
-    EXPECT_FALSE(is_id_safe(parsed->id));
+    const auto zero =
+        parse_response(R"({"id":0,"type":"success","result":{}})");
+    ASSERT_TRUE(zero);
+    EXPECT_TRUE(zero->has_id);
+    EXPECT_EQ(zero->id, 0U);
+    EXPECT_FALSE(parse_response(R"({"id":null,"type":"success","result":{}})"));
 }

@@ -13,9 +13,17 @@
 #include "bidi/script_eval.hpp"
 #include <boost/json.hpp>
 #include <boost/json/value_to.hpp>
+#include <format>
+#include <functional>
+#include <limits>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <type_traits>
 #include <typeinfo>
 
 // Forward declarations must be included
@@ -23,6 +31,103 @@ namespace bidi::script {
 struct ScriptExceptionDetails;
 struct ScriptEvalOutcome;
 class ScriptEvaluateException;
+namespace detail {
+
+template <typename T>
+inline constexpr bool borrows_script_result = std::is_pointer_v<T>;
+
+template <typename Char, typename Traits>
+inline constexpr bool
+    borrows_script_result<std::basic_string_view<Char, Traits>> = true;
+
+template <>
+inline constexpr bool borrows_script_result<boost::json::string_view> = true;
+
+template <typename T, std::size_t Extent>
+inline constexpr bool borrows_script_result<std::span<T, Extent>> = true;
+
+template <typename T>
+inline constexpr bool borrows_script_result<std::reference_wrapper<T>> = true;
+
+template <typename T>
+concept MapWithBorrowedKeys = boost::json::is_map_like<T>::value && requires {
+    requires borrows_script_result<std::remove_cvref_t<
+        std::tuple_element_t<0, std::ranges::range_value_t<T>>>>;
+};
+
+struct OwningScriptResult {};
+
+// Boost.JSON propagates the conversion context to member and element values.
+// Its map conversion constructs keys directly from the JSON object's keys.
+template <typename T>
+    requires(borrows_script_result<T> || MapWithBorrowedKeys<T>)
+auto tag_invoke(boost::json::value_to_tag<T>, const boost::json::value &,
+                const OwningScriptResult &) -> T {
+    throw std::runtime_error("Script result fields must own their data");
+}
+
+inline auto decode_special_number(const boost::json::value &value) -> double {
+    if (value == "NaN") {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    if (value == "Infinity") {
+        return std::numeric_limits<double>::infinity();
+    }
+    if (value == "-Infinity") {
+        return -std::numeric_limits<double>::infinity();
+    }
+    if (value == "-0") {
+        return -0.0;
+    }
+    throw std::runtime_error("Invalid script number value");
+}
+
+inline auto decode_remote_value(const boost::json::object &remote)
+    -> boost::json::value {
+    const auto *type = remote.if_contains("type");
+    if (type && (*type == "null" || *type == "undefined")) {
+        return nullptr;
+    }
+    const auto &value = remote.at("value");
+    if (type && *type == "number" && !value.is_number()) {
+        return decode_special_number(value);
+    }
+    if (type && *type == "array") {
+        const auto &items = value.as_array();
+        boost::json::array result;
+        result.reserve(items.size());
+        for (const auto &item : items) {
+            result.emplace_back(decode_remote_value(item.as_object()));
+        }
+        return result;
+    }
+    if (type && *type == "object") {
+        boost::json::object result;
+        const auto &properties = value.as_array();
+        result.reserve(properties.size());
+        for (const auto &property : properties) {
+            const auto &pair = property.as_array();
+            if (pair.size() != 2) {
+                throw std::runtime_error("Invalid script object property");
+            }
+            const auto &key = pair[0];
+            if (!key.is_string() && key.as_object().at("type") != "string") {
+                throw std::runtime_error("Invalid script object property name");
+            }
+            const auto &name = key.is_string()
+                                   ? key.as_string()
+                                   : key.as_object().at("value").as_string();
+            if (!result.emplace(name, decode_remote_value(pair[1].as_object()))
+                     .second) {
+                throw std::runtime_error("Duplicate script object property");
+            }
+        }
+        return result;
+    }
+    return boost::json::value(value, boost::json::storage_ptr{});
+}
+
+} // namespace detail
 } // namespace bidi::script
 
 namespace bidi::script {
@@ -39,10 +144,15 @@ namespace bidi::script {
  *   }
  * }
  *
- * @tparam T Target C++ type
+ * @tparam T Owning C++ type for the decoded value, or void to discard it
  * @param result BiDi evaluation result object
  * @return Extracted value converted to type T
  * @throws std::runtime_error if extraction fails
+ *
+ * JavaScript undefined is represented as JSON null during conversion.
+ * BiDi special numbers are represented as C++ floating-point values.
+ * Custom conversions must return owned data and forward the conversion
+ * context to any nested value_to or try_value_to calls.
  *
  * @example
  * @code
@@ -53,6 +163,8 @@ namespace bidi::script {
  */
 template <typename T>
 [[nodiscard]] auto extract_value(const boost::json::object &result) -> T {
+    static_assert(!detail::borrows_script_result<std::remove_cvref_t<T>>,
+                  "Use an owning type for a script result");
     try {
         // Navigate to the actual value
         if (!result.contains("result")) {
@@ -65,13 +177,11 @@ template <typename T>
             throw std::runtime_error("'result' field is not an object");
         }
 
-        const auto &result_inner = result_obj.get_object();
-        if (!result_inner.contains("value")) {
-            throw std::runtime_error("Missing 'value' field in result object");
+        if constexpr (!std::is_void_v<T>) {
+            return boost::json::value_to<T>(
+                detail::decode_remote_value(result_obj.as_object()),
+                detail::OwningScriptResult{});
         }
-
-        // Type-safe conversion using Boost.JSON
-        return boost::json::value_to<T>(result_inner.at("value"));
     } catch (const std::exception &e) {
         throw std::runtime_error(std::format(
             "Failed to extract value as {}: {}; Result: {}", typeid(T).name(),
@@ -142,12 +252,11 @@ template <typename T>
  */
 [[nodiscard]] inline auto has_value(const boost::json::object &result) noexcept
     -> bool {
-    try {
-        return result.contains("result") && result.at("result").is_object() &&
-               result.at("result").as_object().contains("value");
-    } catch (...) {
-        return false;
-    }
+    const auto *remote = result.if_contains("result");
+    const auto *object = remote ? remote->if_object() : nullptr;
+    const auto *type = object ? object->if_contains("type") : nullptr;
+    return object && (object->contains("value") ||
+                      (type && (*type == "null" || *type == "undefined")));
 }
 
 // ==================== ScriptEvalOutcome Extraction ====================
@@ -190,8 +299,7 @@ template <typename T>
             throw std::runtime_error("Result is not an object");
         }
 
-        auto result_obj = outcome.result.as_object();
-        return extract_value<T>(result_obj);
+        return extract_value<T>(outcome.result.as_object());
 
     } catch (const ScriptEvaluateException &) {
         throw; // Preserve script exceptions

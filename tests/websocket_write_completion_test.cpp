@@ -1,39 +1,55 @@
-// tests/websocket_write_completion_test.cpp
 #include "bidi/core.hpp"
-#include <chrono>
+
 #include <gtest/gtest.h>
-#include <thread>
 
-using namespace bidi::core;
+#include <memory>
 
-TEST(WebSocketWriteCompletionTest, HandlerCalledAfterWrite) {
-#ifdef BIDI_TESTING
+namespace bidi::core {
+namespace {
+
+TEST(WebSocketWriteCompletionTest,
+     UnconnectedSendCompletesOnAssociatedExecutor) {
+    net::io_context transport_context;
+    net::io_context callback_context;
+    WebSocketClient client(transport_context);
+    int completions = 0;
+
+    client.async_send(
+        "hello",
+        net::bind_executor(callback_context.get_executor(),
+                           [record = std::make_unique<int>(0),
+                            &completions](boost::system::error_code ec) {
+                               EXPECT_EQ(ec, net::error::not_connected);
+                               completions += ++*record;
+                           }));
+
+    EXPECT_EQ(completions, 0);
+    transport_context.run();
+    EXPECT_EQ(completions, 0);
+    callback_context.run();
+    EXPECT_EQ(completions, 1);
+}
+
+TEST(WebSocketWriteCompletionTest, TransportClosesDuringResolve) {
     net::io_context ioc;
-    auto client = std::make_shared<WebSocketClient>(ioc);
+    WebSocketClient client(ioc);
+    int connects = 0;
+    int closes = 0;
 
-    std::atomic<bool> handler_called{false};
+    client.async_connect("ws://127.0.0.1:1", [&](boost::system::error_code ec) {
+        EXPECT_EQ(ec, net::error::operation_aborted);
+        ++connects;
+    });
+    client.async_close([&](boost::system::error_code ec) {
+        EXPECT_FALSE(ec) << ec.message();
+        EXPECT_EQ(connects, 1);
+        ++closes;
+    });
 
-    client->async_send(std::string("hello"),
-                       [&handler_called](boost::system::error_code /*ec*/) {
-                           handler_called.store(true);
-                           // in production the ec should be set on failure
-                       });
-
-    // Run the io_context briefly to drain posted handlers
-    std::thread t([&]() { ioc.run_for(std::chrono::milliseconds(200)); });
-    t.join();
-
-    // Under current implementation this might be true (fire-and-forget)
-    // but test asserts that handler was eventually called (at least)
-    EXPECT_TRUE(handler_called.load());
-#else
-    GTEST_SKIP() << "BIDI_TESTING not enabled";
-#endif
+    ioc.run();
+    EXPECT_EQ(connects, 1);
+    EXPECT_EQ(closes, 1);
 }
 
-TEST(WebSocketWriteCompletionTest, ErrorPropagationPlaceholder) {
-    // Placeholder test: proper error propagation requires transport-level
-    // injection or a mock WebSocket stream. Will be implemented alongside
-    // a small transport shim if requested.
-    GTEST_SKIP() << "Transport-level error injection not implemented";
-}
+} // namespace
+} // namespace bidi::core

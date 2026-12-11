@@ -1,4 +1,5 @@
-// src/bidi_script_eval.cpp - Implementation of parsing/diagnosis of script exceptions
+// src/bidi_script_eval.cpp - Implementation of parsing/diagnosis of script
+// exceptions
 #include "bidi/core.hpp"
 #include "bidi/script_eval.hpp"
 
@@ -17,10 +18,11 @@ try_find_value(const boost::json::object &object,
 }
 
 inline std::string get_string_or_empty(const boost::json::object &object,
-                                       std::string_view key) noexcept {
+                                       std::string_view key) {
     if (const auto *value_ptr = try_find_value(object, key);
         value_ptr != nullptr && value_ptr->is_string()) {
-        return std::string(value_ptr->as_string().c_str());
+        const auto &text = value_ptr->as_string();
+        return std::string(text.data(), text.size());
     }
     return {};
 }
@@ -66,7 +68,7 @@ bool is_script_exception_result(const boost::json::object &result) noexcept {
 }
 
 ScriptExceptionDetails
-parse_script_exception(const boost::json::object &result) noexcept {
+parse_script_exception(const boost::json::object &result) {
     ScriptExceptionDetails det;
     det.exception_type = get_string_or_empty(result, "type");
     if (const auto *details = get_object_ptr(result, "exceptionDetails")) {
@@ -79,9 +81,12 @@ parse_script_exception(const boost::json::object &result) noexcept {
         }
         det.line_number = get_int_opt(*details, "lineNumber");
         det.column_number = get_int_opt(*details, "columnNumber");
-        if (const auto *stack = get_array_ptr(*details, "stackTrace")) {
-            det.stack_frames.reserve(stack->size());
-            for (const auto &frame_value : *stack) {
+        const auto *stack = get_object_ptr(*details, "stackTrace");
+        const auto *frames = stack ? get_array_ptr(*stack, "callFrames")
+                                   : get_array_ptr(*details, "stackTrace");
+        if (frames) {
+            det.stack_frames.reserve(frames->size());
+            for (const auto &frame_value : *frames) {
                 if (!frame_value.is_object()) {
                     continue;
                 }
@@ -106,7 +111,7 @@ parse_script_exception(const boost::json::object &result) noexcept {
 }
 
 PolicyApplicationResult apply_policy(const core::ParsedResponse &response,
-                                     script_eval_policy policy) noexcept {
+                                     script_eval_policy policy) {
     PolicyApplicationResult policy_result;
     if (!response.is_success) {
         return policy_result; // caller decidirá lançar erro de protocolo

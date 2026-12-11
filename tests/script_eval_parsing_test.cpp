@@ -56,3 +56,25 @@ TEST(ScriptEvalParsingTest, ParsesFullExceptionDetails) {
     ASSERT_EQ(parsed.stack_frames.size(), 1U);
     EXPECT_EQ(parsed.stack_frames[0].function_name, "init");
 }
+
+TEST(ScriptEvalParsingTest, ParsesProtocolCallFramesAndPreservesText) {
+    const auto payload = boost::json::parse(R"({
+        "type":"exception",
+        "exceptionDetails":{
+            "text":"fixture\u0000suffix",
+            "stackTrace":{"callFrames":[
+                {"url":"about:blank","functionName":"failHere","lineNumber":0,"columnNumber":8},
+                {"url":"about:blank","functionName":"callSite","lineNumber":7,"columnNumber":4}
+            ]}
+        }
+    })")
+                             .as_object();
+
+    auto parsed = parse_script_exception(payload);
+    const auto &text = payload.at("exceptionDetails").at("text").as_string();
+    EXPECT_EQ(parsed.text, std::string(text.data(), text.size()));
+    ASSERT_EQ(parsed.stack_frames.size(), 2U);
+    EXPECT_EQ(parsed.stack_frames[0].function_name, "failHere");
+    EXPECT_EQ(parsed.stack_frames[0].line_number, 0);
+    EXPECT_EQ(parsed.stack_frames[1].function_name, "callSite");
+}

@@ -1,6 +1,8 @@
 // src/bidi_commands.cpp — BiDi Command Builders implementation
 #include "bidi/commands.hpp"
 
+#include <cmath>
+
 namespace bidi::commands {
 
 // ======================== Session Commands ========================
@@ -373,6 +375,17 @@ auto local_value_string(std::string_view value) -> boost::json::object {
 }
 
 auto local_value_number(double value) -> boost::json::object {
+    std::string_view special;
+    if (std::isnan(value)) {
+        special = "NaN";
+    } else if (std::isinf(value)) {
+        special = std::signbit(value) ? "-Infinity" : "Infinity";
+    } else if (value == 0.0 && std::signbit(value)) {
+        special = "-0";
+    }
+    if (!special.empty()) {
+        return {{"type", "number"}, {"value", special}};
+    }
     return boost::json::object{{"type", "number"}, {"value", value}};
 }
 

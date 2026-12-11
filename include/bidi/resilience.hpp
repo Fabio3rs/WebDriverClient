@@ -12,7 +12,7 @@
  * - Timeout: Temporal constraints with graceful degradation
  */
 
-#include "bidi/client.hpp"
+#include "retry_backoff.hpp"
 #include <chrono>
 
 namespace bidi::resilience {
@@ -27,47 +27,69 @@ struct RetryPolicy {
     }
 };
 
-// timeout_or: run operation with timeout, on timeout recover with fallback
-template <typename T, typename Fallback>
-[[nodiscard]] auto timeout_or(bidi::Task<T> operation,
-                              std::chrono::milliseconds timeout,
-                              Fallback fallback) -> bidi::Task<T> {
-    // Delegate to existing Async composition: timeout + recover
-    return operation.timeout(timeout).recover(
-        [fallback](auto /*ec*/) { return fallback; });
+inline auto backoff_policy(const RetryPolicy &config) -> bidi::RetryPolicy {
+    bidi::RetryPolicy policy;
+    policy.max_tries = config.max_attempts;
+    policy.first_delay = config.base_delay;
+    policy.max_delay = std::chrono::milliseconds::zero();
+    policy.jitter = 0.0;
+    return policy;
 }
 
-// retry: accept a factory that returns a fresh Task for each attempt
+template <typename T, typename Fallback>
+[[nodiscard]] auto timeout_or(asyncx::Async<T> operation,
+                              std::chrono::milliseconds timeout,
+                              Fallback fallback) -> asyncx::Async<T> {
+    auto executor = operation.get_executor();
+    auto bounded = asyncx::timeout(std::move(operation), executor, timeout);
+    return asyncx::Async<T>::defer(
+        executor,
+        [bounded = std::move(bounded),
+         fallback = std::move(fallback)](asyncx::Async<T> result) mutable {
+            asyncx::detail::pipe_completion(
+                bounded, result,
+                [fallback = std::move(fallback)](
+                    asyncx::Async<T> target, std::optional<T> value,
+                    std::optional<asyncx::EC> ec,
+                    std::exception_ptr failure) mutable {
+                    if (value) {
+                        target.fulfill(std::move(*value));
+                    } else if (ec == boost::asio::error::timed_out) {
+                        target.fulfill(std::move(fallback));
+                    } else {
+                        asyncx::detail::forward_failure(target, ec, failure);
+                    }
+                });
+        });
+}
+
+// The overload with an explicit executor waits until consumption to call the
+// factory.
 template <typename T, typename Factory>
 [[nodiscard]] auto retry(Factory attempt_factory,
-                         const RetryPolicy &policy = {}) -> bidi::Task<T> {
-    auto ex = attempt_factory().get_executor();
+                         boost::asio::any_io_executor executor,
+                         const RetryPolicy &policy = {}) -> asyncx::Async<T> {
+    return retry_with_backoff<T>(std::move(attempt_factory),
+                                 std::move(executor), backoff_policy(policy));
+}
 
-    bidi::Task<T> current = attempt_factory();
-    for (int i = 1; i < policy.max_attempts; ++i) {
-        current = current.recover(
-            [ex, i, policy, attempt_factory](auto /*ec*/) -> bidi::Task<T> {
-                auto delay = std::chrono::milliseconds(
-                    policy.base_delay.count() * (1 << (i - 1)));
-                auto timer_async = bidi::Task<void>::make(ex);
-                auto timer = std::make_shared<boost::asio::steady_timer>(ex);
-                timer->expires_after(delay);
-                timer->async_wait(
-                    [timer, timer_async](
-                        const boost::system::error_code &error_code) mutable {
-                        if (!error_code) {
-                            timer_async.fulfill();
-                        } else {
-                            timer_async.fail(error_code);
-                        }
-                    });
-
-                return timer_async.and_then(
-                    [attempt_factory]() { return attempt_factory(); });
-            });
-    }
-
-    return current;
+// With an implicit executor, the first lazy operation supplies that executor.
+template <typename T, typename Factory>
+[[nodiscard]] auto retry(Factory attempt_factory,
+                         const RetryPolicy &policy = {}) -> asyncx::Async<T> {
+    auto first_attempt = std::invoke(attempt_factory);
+    auto executor = first_attempt.get_executor();
+    return retry<T>(
+        [factory = std::move(attempt_factory),
+         first = std::optional(std::move(first_attempt))]() mutable {
+            if (first) {
+                auto operation = std::move(*first);
+                first.reset();
+                return operation;
+            }
+            return std::invoke(factory);
+        },
+        executor, policy);
 }
 
 } // namespace bidi::resilience

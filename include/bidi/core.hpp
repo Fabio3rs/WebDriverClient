@@ -1,36 +1,10 @@
 #pragma once
 /**
  * @file core.hpp
- * @brief Core types and low-level BiDi protocol primitives.
+ * @brief WebDriver BiDi envelopes and strand-serialized session state.
  *
- * This header defines the minimal, spec-aligned core for the BiDi client:
- * - id_type and MAX_SAFE_ID (compatibility with IEEE-754 JavaScript safe
- *   integer range)
- * - fast-path message kind detection used by the router to avoid full JSON
- *   materialization on the hot path
- * - helpers to build commands and parse responses/events
- *
- * Architectural rationale:
- * - Fast-path routing: scans incoming frames to decide Response vs Event with
- *   a light-weight scan instead of allocating/parsing the whole DOM. This is
- *   a key hot-path optimization to reduce allocations and latency.
- * - ID safety: internal storage uses a 64-bit counter (`id_type`) for reuse
- *   and monotonicity; when serializing to wire code must consider
- *   MAX_SAFE_ID to remain interoperable with JS runtimes.
- * - Pending map & timer race: requests are registered in the pending map and
- *   raced with a steady_timer (deterministic timeouts via kernel primitives).
- *   The PendingEntry::timer_generation exists to prevent stale timer callbacks
- *   from affecting newer requests that reuse the same entry object.
- * - Zero busy-wait: All async operations use native kernel suspension via
- *   Boost.Asio primitives (epoll/kqueue/IOCP). No polling loops or sleep.
- * - Write queue serialization: Beast best practice ensures only one
- *   async_write active at a time, preventing overlapping writes.
- * - Arena allocation: JSON parsing uses boost::json::monotonic_resource for
- *   bulk allocation/deallocation. CRITICAL SAFETY RULE: No string_view or
- *   pointer from arena memory may escape the message handler scope; consumers
- *   must materialize copies if values need to outlive the parse operation.
- * - Pool-based allocation: Memory/buffer/timer/pending_entry pools reduce
- *   allocation overhead and improve cache locality under high load.
+ * Command IDs follow the js-uint range from the WebDriver BiDi Working Draft
+ * of 2026-12-10. Incoming messages are parsed once before dispatch.
  *
  * Threading model expectations:
  * - Classes in this header assume they are used from a strand-serialized
@@ -47,16 +21,25 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <optional>
 #include <source_location>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "asyncx.hpp"
 #include "bidi/types/core.hpp"
+
+namespace bidi {
+class AutomationSession;
+class Client;
+class NetworkInterceptHandler;
+} // namespace bidi
 
 namespace bidi::core {
 
@@ -72,9 +55,9 @@ enum class MessageKind {
     Unknown
 };
 
-// Spec: Fast message kind detection (no full JSON parse)
-[[nodiscard]] auto
-detect_message_kind(std::string_view payload) noexcept -> MessageKind;
+// Classify an envelope by its top-level markers.
+[[nodiscard]] auto detect_message_kind(std::string_view payload) noexcept
+    -> MessageKind;
 
 // Spec: Check if ID is within safe integer range
 [[nodiscard]] constexpr auto is_id_safe(std::uint64_t id) noexcept -> bool {
@@ -82,9 +65,9 @@ detect_message_kind(std::string_view payload) noexcept -> MessageKind;
 }
 
 // Spec: Build command message {id, method, params}
-[[nodiscard]] auto
-build_command(id_type id_value, std::string_view method,
-              const boost::json::object &params = {}) -> std::string;
+[[nodiscard]] auto build_command(id_type id_value, std::string_view method,
+                                 const boost::json::object &params = {})
+    -> std::string;
 
 // Spec: Parsed response structure
 struct ParsedResponse {
@@ -104,10 +87,11 @@ struct ParsedResponse {
     std::chrono::steady_clock::duration
         latency{};               // duration between send and response
     bool timeout_expired{false}; // true if locally constructed due to timeout
+    bool has_id{true}; // False for protocol errors with a null wire ID
 };
 
-[[nodiscard]] auto
-parse_response(std::string_view payload) -> std::optional<ParsedResponse>;
+[[nodiscard]] auto parse_response(std::string_view payload)
+    -> std::optional<ParsedResponse>;
 
 // Spec: Parsed event structure
 struct ParsedEvent {
@@ -115,8 +99,8 @@ struct ParsedEvent {
     boost::json::object params;
 };
 
-[[nodiscard]] auto
-parse_event(std::string_view payload) -> std::optional<ParsedEvent>;
+[[nodiscard]] auto parse_event(std::string_view payload)
+    -> std::optional<ParsedEvent>;
 
 // ======================== WebSocket Transport ========================
 
@@ -134,7 +118,7 @@ namespace ws = beast::websocket;
  * Member access rules:
  * - write_queue_, is_writing_, handlers: STRAND-ONLY
  * - Connection state (host_, port_, target_): Set once during connect
- * - pending_responses_, event_handlers_, event_refcount_: STRAND-ONLY
+ * - pending_responses_, event_handlers_, active_subscriptions_: STRAND-ONLY
  */
 class WebSocketClient : public std::enable_shared_from_this<WebSocketClient> {
   public:
@@ -143,75 +127,53 @@ class WebSocketClient : public std::enable_shared_from_this<WebSocketClient> {
     using ConnectHandler = std::function<void(boost::system::error_code)>;
 
     explicit WebSocketClient(net::io_context &ioc);
+    WebSocketClient(net::io_context &ioc,
+                    std::chrono::steady_clock::duration connect_timeout);
 
-    // Parse WebSocket URL and connect
+    ~WebSocketClient() noexcept;
+    WebSocketClient(const WebSocketClient &) = delete;
+    WebSocketClient &operator=(const WebSocketClient &) = delete;
+
+    // Each transport instance accepts a single connection. The associated
+    // cancellation slot supports terminal cancellation during the handshake.
     template <class CompletionToken>
     auto async_connect(std::string_view url, CompletionToken &&token);
 
-    // Send message with write queue serialization
     template <class CompletionToken>
     auto async_send(std::string message, CompletionToken &&token);
 
-    // Set handlers
-    void set_message_handler(MessageHandler handler) {
-        on_message_ = std::move(handler);
-    }
-    void set_error_handler(ErrorHandler handler) {
-        on_error_ = std::move(handler);
-    }
-
-    // Start continuous read loop
+    void set_message_handler(MessageHandler handler);
+    void set_error_handler(ErrorHandler handler);
     void start_read_loop();
 
-    // Close the websocket (best-effort)
-    void close();
+    void close() noexcept;
 
-    // Async close with full buffer cleanup (awaitable)
     template <typename CompletionToken>
     auto async_close(CompletionToken &&token);
 
-    // Get executor for posting callbacks
-    /**
-     * @brief Get executor for async operations
-     * @return Executor by value (safe for capture in lambdas)
-     */
-    auto get_executor() const -> net::any_io_executor {
-        return strand_.get_inner_executor();
-    }
+    auto get_executor() const -> net::any_io_executor;
 
   private:
-    void do_read();
-    void do_write();
-    void on_resolve(const boost::system::error_code &error_code,
-                    const net::ip::tcp::resolver::results_type &results);
-    void on_connect(const boost::system::error_code &error_code,
-                    const net::ip::tcp::endpoint &endpoint);
-    void on_handshake(const boost::system::error_code &error_code);
+    friend class BiDiSession;
+    class Transport;
+    using Completion = std::move_only_function<void(boost::system::error_code)>;
 
-    net::strand<net::io_context::executor_type> strand_;
-    net::ip::tcp::resolver resolver_;
-    ws::stream<beast::tcp_stream> ws_;
-    beast::flat_buffer read_buffer_;
+    static void connect(std::shared_ptr<Transport> transport, std::string url,
+                        Completion completion, std::stop_token stop);
+    static void send(std::shared_ptr<Transport> transport, std::string message,
+                     Completion completion);
+    static void request_close(std::shared_ptr<Transport> transport,
+                              Completion completion);
+    template <typename Handler>
+    static auto bind_completion(const net::any_io_executor &fallback,
+                                Handler &&handler,
+                                net::cancellation_slot slot = {}) -> Completion;
+    template <typename Handler>
+    static auto bind_connect_completion(const net::any_io_executor &fallback,
+                                        Handler &&handler)
+        -> std::pair<Completion, std::stop_token>;
 
-    // Connection state
-    std::string host_;
-    std::string port_;
-    std::string target_;
-    ConnectHandler connect_handler_;
-
-    // Write queue (Beast best practice: serialize writes)
-    // Each queued entry stores the message payload and an optional
-    // completion handler which will be invoked when the underlying
-    // async write completes. This ensures callers are notified of the
-    // real transport result instead of a fire-and-forget acknowledge.
-    using WriteCompletionHandler =
-        std::function<void(const boost::system::error_code &)>;
-    std::deque<std::pair<std::string, WriteCompletionHandler>> write_queue_;
-    bool is_writing_{false};
-
-    // Event handlers
-    MessageHandler on_message_;
-    ErrorHandler on_error_;
+    const std::shared_ptr<Transport> transport_;
 };
 
 // ======================== BiDi Session ========================
@@ -238,13 +200,13 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
         [[nodiscard]] auto is_active() const noexcept -> bool {
             return active_;
         }
-        [[nodiscard]] auto
-        subscription_id() const noexcept -> const std::string & {
+        [[nodiscard]] auto subscription_id() const noexcept
+            -> const std::string & {
             return subscription_id_;
         }
 
-        [[nodiscard]] auto
-        get_source_location() const noexcept -> const std::source_location & {
+        [[nodiscard]] auto get_source_location() const noexcept
+            -> const std::source_location & {
             return loc_;
         }
 
@@ -267,7 +229,7 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
 
     explicit BiDiSession(std::shared_ptr<WebSocketClient> websocket);
     // Default constructible when transport will be injected later
-    BiDiSession() = default;
+    BiDiSession();
 
     // Send command and register response handler
     void send_command(
@@ -275,7 +237,8 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
         ResponseHandler handler,
         std::chrono::milliseconds timeout =
             std::chrono::milliseconds{kDefaultTimeout},
-        const std::source_location &loc = std::source_location::current());
+        const std::source_location &loc = std::source_location::current(),
+        std::stop_token stop = {});
 
     // Awaitable version for coroutines
     [[nodiscard]] auto send_command_awaitable(
@@ -296,9 +259,7 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
                            const std::string &, const std::string &)>
             on_complete)>;
 
-    void set_transport_sender(TransportSender sender) {
-        transport_sender_ = std::move(sender);
-    }
+    void set_transport_sender(TransportSender sender);
 
     // Subscribe to events (global scope). Returns RAII handle.
     [[nodiscard]] auto
@@ -313,6 +274,7 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
         std::string event_method, EventHandler handler,
         std::source_location loc = std::source_location::current())
         -> asyncx::Async<std::shared_ptr<Subscription>>;
+    // Remove the most recently registered global listener for this method.
     void unsubscribe_event(
         const std::string &event_method,
         std::source_location loc = std::source_location::current());
@@ -323,6 +285,12 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
         const std::vector<std::string> &contexts, EventHandler handler,
         std::source_location loc = std::source_location::current())
         -> Subscription;
+    // Complete after the browser confirms the subscription.
+    [[nodiscard]] auto subscribe_event_scoped_async(
+        std::string_view event_method, std::vector<std::string> contexts,
+        EventHandler handler,
+        std::source_location loc = std::source_location::current())
+        -> asyncx::Async<std::shared_ptr<Subscription>>;
     void unsubscribe_event_scoped(
         const std::string &event_method,
         const std::vector<std::string> &contexts,
@@ -355,91 +323,166 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
         std::string method;
         std::string trace_id; // propagated for logging correlation
         net::steady_timer timer;
+        std::unique_ptr<std::stop_callback<std::function<void()>>>
+            stop_callback;
         std::source_location trace_location; // where send_command was called
 
-        /// Generation counter for timer lifecycle (prevents stale timer
-        /// callbacks)
-        ///
-        /// @invariant Lifecycle states:
-        /// - 0: Timer never armed (initial state after construction)
-        /// - >=1: Valid timer generation (incremented on each timer arm)
-        ///
-        /// @pattern On timer arm: increment generation, capture value, register
-        /// async_wait
-        /// @pattern In timer callback: compare captured generation with current
-        /// value
-        ///
-        /// @rationale Prevents race condition where timer fires after entry is:
-        /// - Completed and reused for different request
-        /// - Cancelled and timer is rearmed
-        /// - Entry removed and ID recycled (though atomic counter prevents
-        /// this)
-        ///
-        /// @note Overflow behavior: uint64_t provides 2^64 distinct values.
-        /// At 1 billion increments/second, overflow takes ~584 years.
-        /// Even if overflow occurs, comparison by equality (captured_gen ==
-        /// current_gen) remains correct because we only compare within the
-        /// lifetime of a single PendingEntry. Once entry is erased and
-        /// recreated, generation resets to 0. Therefore, overflow is not a
-        /// practical concern and does not require special handling.
-        ///
-        /// @see ThreadedBiDiSession::PendingEntry for threaded session
-        /// equivalent
-        std::uint64_t timer_generation{0};
         std::chrono::steady_clock::time_point start;
+        std::vector<std::string> unsubscribe_ids;
+        bool shutdown_command = false;
     };
 
   private:
+    friend class ThreadedBiDiSession;
+    static void start(std::shared_ptr<BiDiSession> self, std::string url,
+                      WebSocketClient::Completion completion,
+                      std::stop_token stop);
+    void start_with_stop(std::string url,
+                         WebSocketClient::ConnectHandler handler,
+                         std::stop_token stop);
+    void observe_event(std::string method, EventHandler handler);
     void on_message(const std::string &payload);
     void on_error(const boost::system::error_code &error_code);
 
-    // Helper to satisfy and clear stored subscribe promises for an event
-    void satisfy_subscribe_promises(const std::string &event_method,
-                                    bool success);
-
-    // Revert global event refcount for an event on failure
+    static auto await_subscribe(std::shared_ptr<BiDiSession> self,
+                                std::string event_method, EventHandler handler,
+                                std::source_location loc)
+        -> net::awaitable<Subscription>;
+    void activate_subscription(const std::shared_ptr<Subscription> &sub,
+                               const std::string &id);
     void
-    revert_global_event_refcount_on_failure(const std::string &event_method);
+    unregister_event_listener(const std::string &method,
+                              const std::shared_ptr<EventHandler> &callback,
+                              std::source_location loc);
+    void complete_subscribe(const std::string &method, ParsedResponse response);
+    using Scope = std::pair<std::string, std::vector<std::string>>;
+    using ScopedConfirmation =
+        std::function<bool(std::string_view, std::string_view)>;
+    struct ScopedListener {
+        std::shared_ptr<EventHandler> handler;
+        ScopedConfirmation confirm;
+    };
+    struct ScopedSubscription {
+        std::string id;
+        std::vector<ScopedListener> listeners;
+    };
 
-    // Revert context-scoped refcounts for a list of contexts on failure
-    void revert_context_refcounts_on_failure(
-        const std::string &event_method,
-        const std::vector<std::string> &contexts);
+    auto make_scoped_subscription(std::string method,
+                                  std::vector<std::string> contexts,
+                                  EventHandler handler,
+                                  std::source_location loc) -> Subscription;
+    void register_scoped(const Scope &scope, ScopedListener listener,
+                         std::source_location loc);
+    void start_scoped_subscription(const Scope &scope,
+                                   std::source_location loc);
+    void complete_scoped(const Scope &scope, ParsedResponse response,
+                         std::source_location loc);
+    void unregister_scoped(const Scope &scope,
+                           const std::shared_ptr<EventHandler> &callback,
+                           std::source_location loc);
+    friend class bidi::AutomationSession;
+    friend class bidi::Client;
+    friend class bidi::NetworkInterceptHandler;
+    auto subscribe_group(boost::json::object params, std::source_location loc)
+        -> asyncx::Async<Subscription>;
+    void send_unsubscribe(std::string id, std::source_location loc);
+    auto listeners_for(const ParsedEvent &event)
+        -> std::vector<std::shared_ptr<EventHandler>>;
+    using TopologyCompletion = std::function<void(bool, std::string_view)>;
+    void ensure_context_topology(TopologyCompletion completion,
+                                 std::source_location loc);
+    auto await_context_topology(std::source_location loc)
+        -> net::awaitable<void>;
+    void complete_context_topology(std::string id,
+                                   const ParsedResponse &response);
+    void finish_context_topology(bool success, std::string_view error);
+    void update_context_topology(const ParsedEvent &event);
+    void remove_context_subtree(std::string_view context);
+    [[nodiscard]] auto top_level_context(std::string_view context) const
+        -> std::string_view;
+    [[nodiscard]] auto
+    context_matches(std::string_view context,
+                    const std::vector<std::string> &scope) const -> bool;
 
-    // Send subscribe over the wire for a global event (0->1 transition)
-    void send_subscribe_wire_global(const std::string &event_method);
+    void start_command(
+        std::string method, boost::json::object params, ResponseHandler handler,
+        std::chrono::milliseconds timeout, std::source_location loc,
+        std::stop_token stop, bool shutdown_command = false,
+        std::optional<std::chrono::steady_clock::time_point> deadline = {});
+    void queue_command(
+        std::string method, boost::json::object params, ResponseHandler handler,
+        std::chrono::milliseconds timeout, std::source_location loc,
+        std::stop_token stop, bool shutdown_command,
+        std::optional<std::chrono::steady_clock::time_point> deadline = {});
+    auto send_cleanup_command(
+        std::string_view method, boost::json::object params,
+        std::chrono::milliseconds timeout,
+        std::source_location loc = std::source_location::current())
+        -> net::awaitable<ParsedResponse>;
+    static auto await_command(std::shared_ptr<BiDiSession> self,
+                              std::string method, boost::json::object params,
+                              std::chrono::milliseconds timeout,
+                              std::source_location loc, bool shutdown_command)
+        -> net::awaitable<ParsedResponse>;
+    void complete_request(
+        ParsedResponse response,
+        std::optional<std::chrono::steady_clock::time_point> received_at = {});
+    void fail_pending(std::string_view code, std::string_view message);
+    void begin_shutdown(std::string_view cancellation_code);
+    static auto quiesce(std::shared_ptr<BiDiSession> self)
+        -> net::awaitable<void>;
+    void cancel_retries();
+    [[nodiscard]] auto has_pending_operations() const -> bool;
+    void complete_composed_operation();
+    void notify_drained();
+    static auto shutdown(std::shared_ptr<BiDiSession> self)
+        -> net::awaitable<boost::system::error_code>;
+    auto take_subscriptions() -> boost::json::array;
+    static auto await_drain(std::shared_ptr<BiDiSession> self,
+                            std::chrono::milliseconds timeout)
+        -> net::awaitable<void>;
 
-    // Send subscribe over the wire for a scoped event (contexts list moved)
-    void send_subscribe_wire_scoped(const std::string &event_method,
-                                    std::vector<std::string> contexts);
-
-    std::shared_ptr<WebSocketClient> ws_;
-    std::atomic<id_type> next_id_{1ULL};
+    // A closed AutomationSession can leave a retained client or session.
+    // Destroy the transport and executor before releasing the owned context.
+    std::shared_ptr<net::io_context> retained_io_context_;
+    const std::shared_ptr<WebSocketClient> ws_;
+    const net::any_io_executor executor_;
+    id_type next_id_ = 1;
+    bool disconnecting_ = false;
+    bool shutdown_requested_ = false;
+    bool shutdown_running_ = false;
+    std::optional<boost::system::error_code> shutdown_result_;
+    std::vector<std::shared_ptr<net::steady_timer>> shutdown_waiters_;
 
     std::unordered_map<id_type, PendingEntry> pending_responses_;
+    std::atomic<std::size_t> pending_count_{0};
+    std::size_t pending_subscription_commands_ = 0;
+    std::optional<net::steady_timer> subscription_drain_;
+    std::size_t active_composed_operations_ = 0;
+    std::stop_source retry_stop_;
+    std::vector<std::shared_ptr<net::steady_timer>> drain_waiters_;
 
-    // Event subscriptions: method -> handlers (multiple subscribers supported)
-    std::unordered_map<std::string, std::vector<std::shared_ptr<EventHandler>>>
-        event_handlers_;
-    // Global refcount per method to dedupe wire subscribe/unsubscribe
-    std::unordered_map<std::string, std::size_t> event_refcount_;
-    // Context-scoped refcounts: context -> (method -> count)
-    std::unordered_map<std::string,
-                       std::unordered_map<std::string, std::size_t>>
-        context_event_refcount_;
-    // Pending subscribe confirmation promises per event method
-    std::unordered_map<std::string,
-                       std::vector<std::shared_ptr<std::promise<bool>>>>
-        subscribe_promises_;
-    // Exposed shared futures map cache (optional)
-    std::unordered_map<std::string, std::shared_future<bool>>
-        subscribe_futures_;
-    // Callback-based subscribers for confirmation (non-blocking resume)
-    std::unordered_map<std::string, std::vector<std::function<void(bool)>>>
+    struct EventListener {
+        std::shared_ptr<EventHandler> handler;
+        bool subscribed = false;
+    };
+    std::unordered_map<std::string, std::vector<EventListener>> event_handlers_;
+    std::map<Scope, ScopedSubscription> scoped_subscriptions_;
+    using SubscribeCompletion =
+        std::function<void(const ParsedResponse &, const std::string &)>;
+    std::unordered_map<std::string, std::vector<SubscribeCompletion>>
         subscribe_callbacks_;
 
     // Active subscription IDs per event method (for unsubscribe operations)
     std::unordered_map<std::string, std::string> active_subscriptions_;
+    std::unordered_set<std::string> remote_subscriptions_;
+
+    using ContextParents = std::map<std::string, std::string, std::less<>>;
+    ContextParents context_parents_;
+    std::optional<std::map<std::string, std::optional<std::string>>>
+        context_changes_;
+    std::vector<TopologyCompletion> topology_waiters_;
+    bool context_topology_ready_ = false;
 
     // Optional transport sender used by core to send async commands via
     // the underlying transport implementation (e.g., ThreadedBiDiSession).
@@ -472,7 +515,7 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
      * @return Number of pending requests
      */
     [[nodiscard]] auto test_pending_size() const -> std::size_t {
-        return pending_responses_.size();
+        return pending_count_.load(std::memory_order_relaxed);
     }
 
     /**
@@ -499,12 +542,8 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
      *          Forcefully discards all in-flight requests without waiting
      *          for responses. Use only during cleanup/shutdown.
      */
-    void test_pending_clear() noexcept {
-        try {
-            pending_responses_.clear();
-        } catch (...) {
-            // Silently ignore - we're cleaning up anyway
-        }
+    void test_pending_clear() {
+        fail_pending("cancelled", "pending requests cleared");
     }
 
     /**
@@ -517,14 +556,12 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
     void test_clear_event_handlers() noexcept {
         try {
             event_handlers_.clear();
-            event_refcount_.clear();
-            context_event_refcount_.clear();
+            scoped_subscriptions_.clear();
         } catch (...) {
             // Silently ignore - we're cleaning up anyway
         }
     }
 
-    void wait_pending_operations_complete(std::chrono::milliseconds timeout);
     // Asynchronous variant that can be co_awaited on the session's executor.
     // This should be used when calling from within the io_context/strand so
     // the executor is not blocked.
@@ -534,191 +571,126 @@ class BiDiSession : public std::enable_shared_from_this<BiDiSession> {
 
 // ======================== Template Implementations ========================
 
+template <typename Handler>
+auto WebSocketClient::bind_completion(const net::any_io_executor &fallback,
+                                      Handler &&handler,
+                                      net::cancellation_slot slot)
+    -> Completion {
+    auto work =
+        net::make_work_guard(net::get_associated_executor(handler, fallback));
+    return [work = std::move(work), handler = std::forward<Handler>(handler),
+            slot](boost::system::error_code ec) mutable {
+        auto allocator = net::get_associated_allocator(handler);
+        auto executor = work.get_executor();
+        net::post(executor,
+                  net::bind_allocator(allocator, [handler = std::move(handler),
+                                                  slot, ec]() mutable {
+                      if (slot.is_connected()) {
+                          slot.clear();
+                      }
+                      std::move(handler)(ec);
+                  }));
+        work.reset();
+    };
+}
+
+template <typename Handler>
+auto WebSocketClient::bind_connect_completion(
+    const net::any_io_executor &fallback, Handler &&handler)
+    -> std::pair<Completion, std::stop_token> {
+    auto slot = net::get_associated_cancellation_slot(handler);
+    std::stop_source stop(std::nostopstate);
+    if (slot.is_connected()) {
+        stop = std::stop_source{};
+        slot.assign([stop](net::cancellation_type type) mutable {
+            if ((type & net::cancellation_type::terminal) !=
+                net::cancellation_type::none) {
+                stop.request_stop();
+            }
+        });
+    }
+    return {bind_completion(fallback, std::forward<Handler>(handler), slot),
+            stop.get_token()};
+}
+
 template <class CompletionToken>
 auto WebSocketClient::async_connect(std::string_view url,
                                     CompletionToken &&token) {
-    auto wrapper = [this, url = std::string(url)](auto &&handler) {
-        // Parse WebSocket URL: ws://host:port/path
-        connect_handler_ = std::forward<decltype(handler)>(handler);
-
-        std::string url_str = url.starts_with("ws://")
-                                  ? std::string(url.substr(5))
-                                  : std::string(url);
-        auto slash_pos = url_str.find('/');
-        auto host_port = (slash_pos != std::string::npos)
-                             ? url_str.substr(0, slash_pos)
-                             : url_str;
-        target_ =
-            (slash_pos != std::string::npos) ? url_str.substr(slash_pos) : "/";
-
-        auto colon_pos = host_port.find(':');
-        if (colon_pos != std::string::npos) {
-            host_ = host_port.substr(0, colon_pos);
-            port_ = host_port.substr(colon_pos + 1);
-        } else {
-            host_ = host_port;
-            port_ = "80";
-        }
-
-        resolver_.async_resolve(
-            host_, port_, [self = shared_from_this()](auto ec, auto results) {
-                self->on_resolve(ec, results);
-            });
+    auto initiation = [transport = transport_, executor = get_executor(),
+                       url = std::string(url)](auto &&handler) mutable {
+        auto [completion, stop] = bind_connect_completion(
+            executor, std::forward<decltype(handler)>(handler));
+        connect(std::move(transport), std::move(url), std::move(completion),
+                stop);
     };
-
     return net::async_initiate<CompletionToken,
                                void(boost::system::error_code)>(
-        std::move(wrapper), token);
+        std::move(initiation), token);
 }
 
 template <class CompletionToken>
 auto WebSocketClient::async_send(std::string message, CompletionToken &&token) {
-    auto wrapper = [this,
-                    message = std::move(message)](auto &&handler) mutable {
-        net::post(strand_, [this, message = std::move(message),
-                            handler = std::forward<decltype(handler)>(
-                                handler)]() mutable {
-            // Store the message and its completion handler together so the
-            // handler can be invoked with the real transport result once
-            // the async write completes.
-            write_queue_.emplace_back(
-                std::move(message),
-                WriteCompletionHandler{
-                    [h = std::move(handler)](
-                        const boost::system::error_code &ec) mutable {
-                        h(ec);
-                    }});
-
-            if (!is_writing_) {
-                do_write();
-            }
-        });
+    auto initiation = [transport = transport_, executor = get_executor(),
+                       message = std::move(message)](auto &&handler) mutable {
+        send(std::move(transport), std::move(message),
+             bind_completion(executor,
+                             std::forward<decltype(handler)>(handler)));
     };
-
     return net::async_initiate<CompletionToken,
                                void(boost::system::error_code)>(
-        std::move(wrapper), token);
+        std::move(initiation), token);
 }
 
 template <class CompletionToken>
 auto WebSocketClient::async_close(CompletionToken &&token) {
-    auto wrapper = [this](auto &&handler) {
-        net::post(strand_, [this, handler = std::forward<decltype(handler)>(
-                                      handler)]() mutable {
-            // Close WebSocket (signals end of communication)
-            boost::system::error_code close_ec;
-            ws_.close(ws::close_code::normal, close_ec);
-
-            // Explicitly clear buffers to release memory
-            try {
-                beast::flat_buffer empty_buffer;
-                read_buffer_ = std::move(empty_buffer);
-            } catch (...) {
-                // Best-effort buffer cleanup
-            }
-
-            // Clear write queue and callbacks
-            try {
-                std::deque<std::pair<std::string, WriteCompletionHandler>>
-                    empty_queue;
-                write_queue_.swap(empty_queue);
-            } catch (...) {
-                // Best-effort queue cleanup
-            }
-
-            // Clear all event handlers (break reference cycles)
-            try {
-                on_message_ = {};
-                on_error_ = {};
-                connect_handler_ = {};
-            } catch (...) {
-                // Best-effort handler cleanup
-            }
-
-            // Invoke completion handler with result
-            handler(close_ec);
-        });
+    auto initiation = [transport = transport_,
+                       executor = get_executor()](auto &&handler) mutable {
+        request_close(std::move(transport),
+                      bind_completion(
+                          executor, std::forward<decltype(handler)>(handler)));
     };
-
     return net::async_initiate<CompletionToken,
                                void(boost::system::error_code)>(
-        std::move(wrapper), token);
+        std::move(initiation), token);
 }
 
 template <class CompletionToken>
 auto BiDiSession::async_start(std::string_view websocket_url,
                               CompletionToken &&token) {
-    auto wrapper = [this, websocket_url = std::string(websocket_url)](
-                       auto &&handler) mutable {
-        ws_->set_message_handler(
-            [this](const std::string &msg) { on_message(msg); });
-        ws_->set_error_handler([this](auto ec) { on_error(ec); });
-
-        ws_->async_connect(websocket_url,
-                           [handler = std::forward<decltype(handler)>(handler)](
-                               auto ec) mutable {
-                               if (!ec) {
-                                   // Connection successful, start read loop
-                                   // Note: ws_ is now managed by this
-                                   // BiDiSession
-                               }
-                               handler(ec);
-                           });
+    auto initiation = [self = shared_from_this(),
+                       url =
+                           std::string(websocket_url)](auto &&handler) mutable {
+        auto [completion, stop] = WebSocketClient::bind_connect_completion(
+            self->get_executor(), std::forward<decltype(handler)>(handler));
+        start(std::move(self), std::move(url), std::move(completion), stop);
     };
-
     return net::async_initiate<CompletionToken,
                                void(boost::system::error_code)>(
-        std::move(wrapper), token);
+        std::move(initiation), token);
 }
 
 template <typename CompletionToken>
 auto BiDiSession::async_disconnect(CompletionToken &&token) {
-    auto wrapper = [this](auto &&handler) {
-        // Step 1: Clear pending responses
-        for (auto it = pending_responses_.begin();
-             it != pending_responses_.end();) {
-            auto id = it->first;
-            auto &entry = it->second;
-            boost::system::error_code timer_ec;
-            entry.timer.cancel(timer_ec);
-
-            ParsedResponse resp;
-            resp.id = id;
-            resp.is_success = false;
-            resp.error_code = bidi::ErrorCode::UnknownError;
-            resp.error_code_raw = "shutdown";
-            resp.error_message = "session disconnecting";
-            resp.trace_id = entry.trace_id;
-            resp.trace_location = entry.trace_location;
-            auto response_handler = std::move(entry.handler);
-            it = pending_responses_.erase(it);
-            if (response_handler) {
-                response_handler(std::move(resp));
-            }
-        }
-
-        // Step 2: Perform async WebSocket close with full buffer cleanup
-        if (ws_) {
-            ws_->async_close(
-                [handler = std::forward<decltype(handler)>(handler),
-                 self = shared_from_this()](
-                    const boost::system::error_code &ec) mutable {
-                    // Step 3: Reset WebSocket pointer after async close
-                    if (self->ws_) {
-                        self->ws_.reset();
-                    }
-                    handler(ec);
+    auto initiation = [self = shared_from_this()](auto &&handler) {
+        auto completion = WebSocketClient::bind_completion(
+            self->executor_, std::forward<decltype(handler)>(handler));
+        net::post(self->executor_, [self, completion =
+                                              std::move(completion)]() mutable {
+            self->begin_shutdown("shutdown");
+            net::co_spawn(
+                self->executor_, shutdown(self),
+                [completion = std::move(completion)](
+                    std::exception_ptr failure,
+                    boost::system::error_code error) mutable {
+                    completion(
+                        failure ? make_error_code(boost::system::errc::io_error)
+                                : error);
                 });
-        } else {
-            // No WebSocket to close, just invoke handler
-            boost::system::error_code no_error;
-            handler(no_error);
-        }
+        });
     };
-
     return net::async_initiate<CompletionToken,
                                void(boost::system::error_code)>(
-        std::move(wrapper), token);
+        std::move(initiation), token);
 }
 
 } // namespace bidi::core

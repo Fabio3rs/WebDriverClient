@@ -59,25 +59,10 @@ namespace bidi {
 class SessionGuard {
   private:
     WebDriver driver_;
-    std::string session_id_;
-    bool connected_{false};
 
   public:
     explicit SessionGuard(std::string url) {
         driver_.webDriverUrl = std::move(url);
-    }
-
-    ~SessionGuard() noexcept {
-        if (connected_ && !session_id_.empty()) {
-            try {
-                driver_.quit();
-            } catch (const std::exception &exception) {
-                logging::log_error(std::string("Failed to cleanup session: ") +
-                                   exception.what());
-            } catch (...) {
-                logging::log_error("Unknown error during session cleanup");
-            }
-        }
     }
 
     SessionGuard(const SessionGuard &) = delete;
@@ -89,9 +74,6 @@ class SessionGuard {
                  bool headless) -> std::expected<std::string, std::string> {
         try {
             auto response = driver_.connect(args, browser_name, headless);
-            session_id_ = driver_.sessionId;
-            connected_ = true;
-
             if (!response.contains("capabilities") ||
                 !response["capabilities"].contains("webSocketUrl")) {
                 return std::unexpected(
@@ -110,9 +92,6 @@ class SessionGuard {
         -> std::expected<std::string, std::string> {
         try {
             auto response = driver_.connect_with_payload(payload);
-            session_id_ = driver_.sessionId;
-            connected_ = true;
-
             if (!response.contains("capabilities") ||
                 !response["capabilities"].contains("webSocketUrl")) {
                 return std::unexpected(
@@ -127,11 +106,11 @@ class SessionGuard {
     }
 
     [[nodiscard]] auto session_id() const noexcept -> const std::string & {
-        return session_id_;
+        return driver_.sessionId;
     }
 
     [[nodiscard]] auto is_connected() const noexcept -> bool {
-        return connected_;
+        return !driver_.sessionId.empty();
     }
 };
 
@@ -416,75 +395,59 @@ class ClientGuard {
     }
 
     /**
-     * @brief Synchronous graceful cleanup helper
-     *
-     * This method can be called from non-io threads to perform a graceful
-     * shutdown: it will run an awaitable on the session executor to wait for
-     * pending operations to complete (up to a timeout) and then disconnect.
-     *
-     * WARNING: Do NOT call this from the io_context/strand thread; it will
-     * block waiting for the async shutdown and deadlock the executor.
+     * Drain and close using an executor running on another thread.
+     * On an I/O thread, schedule cleanup and return immediately.
      */
     void cleanup_graceful(std::chrono::milliseconds timeout =
                               std::chrono::milliseconds(5000)) noexcept {
         if (cleanup_completed_) {
             return;
         }
-
-        try {
-            if (!client_) {
-                perform_cleanup_();
-                return;
-            }
-
-            if (auto session = client_->session()) {
-                // Launch coroutine on session executor and wait via future
-                std::promise<void> p;
-                auto f = p.get_future();
-
-                boost::asio::post(session->get_executor(), [session, timeout,
-                                                            prom = std::move(
-                                                                p)]() mutable {
-                    // co_spawn a coroutine that awaits pending operations then
-                    // sets promise
-                    boost::asio::co_spawn(
-                        session->get_executor(),
-                        [session, timeout, prom = std::move(prom)]() mutable
-                            -> boost::asio::awaitable<void> {
-                            co_await session->await_pending_operations_complete(
-                                timeout);
-                            session->disconnect();
-                            try {
-                                prom.set_value();
-                            } catch (...) { // NOLINT: promise may be already
-                                            // satisfied or broken - ignore
-                            }
-                            co_return;
-                        },
-                        boost::asio::detached);
-                });
-
-                // Wait for completion (caller must not be on io_context thread)
-                if (f.valid()) {
-                    if (f.wait_for(timeout + std::chrono::milliseconds(100)) ==
-                        std::future_status::timeout) {
-                        logging::log_warning(
-                            "ClientGuard::cleanup_graceful timed out waiting "
-                            "for async shutdown");
-                    }
-                }
-            }
-        } catch (const std::exception &e) {
-            logging::log_error(
-                std::string("ClientGuard::cleanup_graceful exception: ") +
-                e.what());
-        } catch (...) {
-            logging::log_error(
-                "ClientGuard::cleanup_graceful unknown exception");
+        auto session = client_ ? client_->session() : nullptr;
+        if (!session) {
+            perform_cleanup_();
+            return;
         }
 
-        // Final cleanup of local resources
+        auto executor = session->get_executor();
+        using Strand =
+            boost::asio::strand<boost::asio::io_context::executor_type>;
+        using SystemStrand = boost::asio::strand<boost::asio::system_executor>;
+        const auto *strand = executor.target<Strand>();
+        const auto *system_strand = executor.target<SystemStrand>();
+        if ((strand && strand->get_inner_executor().running_in_this_thread()) ||
+            (system_strand && system_strand->running_in_this_thread())) {
+            perform_cleanup_();
+            return;
+        }
+
+        clear_subscriptions();
+        try {
+            auto closed = boost::asio::co_spawn(
+                executor, await_session_close(std::move(session), timeout),
+                boost::asio::use_future);
+            if (closed.wait_for(timeout + std::chrono::seconds(3)) ==
+                std::future_status::ready) {
+                closed.get();
+                client_.reset();
+                cleanup_started_ = true;
+                cleanup_completed_ = true;
+                return;
+            }
+            logging::log_warning("ClientGuard graceful cleanup timed out");
+        } catch (...) {
+            logging::log_error("ClientGuard graceful cleanup failed", {},
+                               std::current_exception());
+        }
         perform_cleanup_();
+    }
+
+  private:
+    static auto await_session_close(std::shared_ptr<core::BiDiSession> session,
+                                    std::chrono::milliseconds timeout)
+        -> boost::asio::awaitable<void> {
+        co_await session->await_pending_operations_complete(timeout);
+        co_await session->async_disconnect(boost::asio::use_awaitable);
     }
 };
 

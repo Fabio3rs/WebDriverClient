@@ -115,3 +115,25 @@ TEST(Asyncx, AttachOrRunExecutesInlineIfDone) {
 // CompletionTokenSupport test (awaitable) omitted for now: requires coroutine
 // test harness. Can be added later using boost::asio::co_spawn context with run
 // loop.
+
+TEST(Asyncx, MaterializesComposedCallbackOnce) {
+    net::io_context io;
+    int starts = 0;
+    auto source = Async<int>::from_callback(
+        io.get_executor(), [&](auto complete, std::stop_token) {
+            ++starts;
+            complete(EC{}, 21);
+        });
+    auto mapped = source.map([](int value) { return value * 2; });
+    auto bounded = timeout(mapped, io.get_executor(), std::chrono::seconds(1));
+
+    io.poll();
+    EXPECT_EQ(starts, 0);
+    auto first = bounded.as_boost_future();
+    auto second = bounded.as_boost_future();
+    io.restart();
+    io.run();
+    EXPECT_EQ(starts, 1);
+    EXPECT_EQ(first.get(), 42);
+    EXPECT_EQ(second.get(), 42);
+}

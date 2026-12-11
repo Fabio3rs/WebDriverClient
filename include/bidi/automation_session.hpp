@@ -9,9 +9,10 @@
 #include "bidi/script/extraction.hpp"
 #include "bidi/script/function_wrapper.hpp"
 #include "bidi/script_eval.hpp"
+#include <atomic>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
+#include <boost/asio/use_future.hpp>
 #include <boost/json/object.hpp>
 #include <cassert>
 #include <chrono>
@@ -179,7 +180,8 @@ class AutomationSession {
      *
      * @note Phase 1 failures are captured in run() and rethrown
      * @note start() is blocking, but run() is fully asynchronous
-     * @note run() is reusable after automatic restart()
+     * @note Sequential run() calls reuse the BiDi connection until cleanup or
+     * failure.
      *
      * @see run() for async workflow continuation
      * @see IoContextRunner for thread lifecycle management
@@ -244,8 +246,8 @@ class AutomationSession {
      * @see AutomationSessionBuilder for fluent configuration
      * @see run() for async workflow continuation
      */
-    [[nodiscard]] static auto
-    start(const AutomationSessionConfig &config) -> AutomationSession;
+    [[nodiscard]] static auto start(const AutomationSessionConfig &config)
+        -> AutomationSession;
 
     /**
      * @brief Navigate to URL in the default context (ASYNC)
@@ -297,8 +299,12 @@ class AutomationSession {
      */
     [[nodiscard]] auto
     navigate(std::string_view url,
-             commands::browsing_context::ReadinessState wait =
-                 commands::browsing_context::ReadinessState::complete,
+             const std::source_location &loc = std::source_location::current())
+        -> Task<std::string>;
+
+    [[nodiscard]] auto
+    navigate(std::string_view url,
+             commands::browsing_context::ReadinessState wait,
              const std::source_location &loc = std::source_location::current())
         -> Task<std::string>;
 
@@ -378,7 +384,8 @@ class AutomationSession {
      * Uses a browser-side MutationObserver, so waiting does not poll either
      * the browser or the client. The operation completes immediately when the
      * element already exists and returns false when the timeout expires.
-     * Invalid selectors and script or transport failures remain errors.
+     * Cancellation disconnects the browser observer. Invalid selectors and
+     * script or transport failures remain errors.
      *
      * @param selector CSS selector or XPath expression
      * @param timeout Maximum browser-side wait duration
@@ -407,7 +414,7 @@ class AutomationSession {
      * Evaluates expression and automatically converts result to specified type.
      * Eliminates manual JSON parsing boilerplate.
      *
-     * @tparam T Expected return type (must be Boost.JSON compatible)
+     * @tparam T Expected return type, or void to discard the result
      * @param expression JavaScript code to evaluate
      * @return Task<T> - Typed result (lazy, awaitable)
      *
@@ -431,24 +438,11 @@ class AutomationSession {
      * @endcode
      */
     template <typename T>
-    [[nodiscard]] auto
-    evaluate_as(std::string_view expression,
-                const std::source_location &loc =
-                    std::source_location::current()) -> Task<T> {
-        return evaluate(expression, loc)
-            .map(
-                [expr = std::string(expression),
-                 loc](boost::json::object result) -> T {
-                    (void)loc; // suppress unused parameter warning
-                    try {
-                        return bidi::script::extract_value<T>(result);
-                    } catch (const std::exception &e) {
-                        throw std::runtime_error(std::format(
-                            "evaluate_as failed for expression '{}': {}", expr,
-                            e.what()));
-                    }
-                },
-                loc);
+    [[nodiscard]] auto evaluate_as(
+        std::string_view expression,
+        const std::source_location &loc = std::source_location::current())
+        -> Task<T> {
+        return evaluate_as_outcome<T>(expression, loc);
     }
 
     /**
@@ -468,10 +462,10 @@ class AutomationSession {
      * @endcode
      */
     template <typename T>
-    [[nodiscard]] auto
-    evaluate_as_or(std::string_view expression, T fallback,
-                   const std::source_location &loc =
-                       std::source_location::current()) -> Task<T> {
+    [[nodiscard]] auto evaluate_as_or(
+        std::string_view expression, T fallback,
+        const std::source_location &loc = std::source_location::current())
+        -> Task<T> {
         return evaluate(expression, loc)
             .map([fallback = std::move(fallback),
                   loc](boost::json::object result) -> T {
@@ -509,10 +503,19 @@ class AutomationSession {
      */
     [[nodiscard]] auto evaluate_outcome(
         std::string_view expression,
-        script::script_eval_policy policy =
-            script::script_eval_policy::return_outcome,
         const std::source_location &loc = std::source_location::current())
         -> Task<script::ScriptEvalOutcome> {
+        return evaluate_outcome(expression, config_.default_script_policy, loc);
+    }
+
+    [[nodiscard]] auto evaluate_outcome(
+        std::string_view expression, script::script_eval_policy policy,
+        const std::source_location &loc = std::source_location::current())
+        -> Task<script::ScriptEvalOutcome> {
+        if (!client_guard_) {
+            throw std::runtime_error(
+                "Evaluate called before run() - WebSocket not connected");
+        }
         return client_guard_->client()->evaluate(expression, context_id_,
                                                  policy, true, loc);
     }
@@ -545,25 +548,35 @@ class AutomationSession {
      * @endcode
      */
     template <typename T>
-    [[nodiscard]] auto
-    evaluate_as_outcome(std::string_view expression,
-                        script::script_eval_policy policy =
-                            script::script_eval_policy::return_outcome,
-                        const std::source_location &loc =
-                            std::source_location::current()) -> Task<T> {
+    [[nodiscard]] auto evaluate_as_outcome(
+        std::string_view expression,
+        const std::source_location &loc = std::source_location::current())
+        -> Task<T> {
+        return evaluate_as_outcome<T>(expression, config_.default_script_policy,
+                                      loc);
+    }
+
+    template <typename T>
+    [[nodiscard]] auto evaluate_as_outcome(
+        std::string_view expression, script::script_eval_policy policy,
+        const std::source_location &loc = std::source_location::current())
+        -> Task<T> {
         return evaluate_outcome(expression, policy, loc)
-            .map([expr = std::string(expression)](
-                     script::ScriptEvalOutcome outcome) -> T {
-                try {
-                    return script::extract_value_from_outcome<T>(outcome);
-                } catch (const script::ScriptEvaluateException &) {
-                    throw; // Preserve rich exception details
-                } catch (const std::exception &e) {
-                    throw std::runtime_error(std::format(
-                        "evaluate_as_outcome failed for expression '{}': {}",
-                        expr, e.what()));
-                }
-            });
+            .map(
+                [expr = std::string(expression)](
+                    const script::ScriptEvalOutcome &outcome) -> T {
+                    try {
+                        return script::extract_value_from_outcome<T>(outcome);
+                    } catch (const script::ScriptEvaluateException &) {
+                        throw;
+                    } catch (const std::exception &e) {
+                        throw std::runtime_error(
+                            std::format("evaluate_as_outcome failed for "
+                                        "expression '{}': {}",
+                                        expr, e.what()));
+                    }
+                },
+                loc);
     }
 
     /**
@@ -615,10 +628,22 @@ class AutomationSession {
     template <typename Result, typename... Args>
     [[nodiscard]] auto make_function(
         std::string function_declaration,
-        script::script_eval_policy policy =
-            script::script_eval_policy::throw_on_script_exception,
         const std::source_location &loc = std::source_location::current())
         -> script::FunctionBidi<Result, Args...> {
+        return make_function<Result, Args...>(std::move(function_declaration),
+                                              config_.default_script_policy,
+                                              loc);
+    }
+
+    template <typename Result, typename... Args>
+    [[nodiscard]] auto make_function(
+        std::string function_declaration, script::script_eval_policy policy,
+        const std::source_location &loc = std::source_location::current())
+        -> script::FunctionBidi<Result, Args...> {
+        if (!client_guard_) {
+            throw std::runtime_error(
+                "make_function requires an active BiDi session");
+        }
         (void)loc; // Available for debugging via GDB
         return script::make_function_caller<Result, Args...>(
             client_guard_->client(), context_id_,
@@ -626,346 +651,73 @@ class AutomationSession {
     }
 
     /**
-     * @brief Run a coroutine workflow with automatic io_context management
-     *
-     * **CRITICAL CLEANUP GUARANTEE** (with architectural tradeoff):
-     *
-     * This method orchestrates ALL complexity:
-     * - co_spawn with exception handling
-     * - Blocking io_context.run() execution
-     * - Exit code extraction
-     * - **CRITICAL**: Cleanup guarantee via ScopeGuard (RAII)
-     *
-     * **Normal Execution Flow (Success Path)**:
-     * ```
-     * 1. ScopeGuard created (guarantees cleanup)
-     * 2. Connect WebSocket if Phase 1 still pending
-     * 3. co_spawn launches workflow on io_context
-     * 4. io_context.run() blocks main thread
-     * 5. Workflow executes and returns
-     * 6. ~ScopeGuard: cleanup (BiDi disconnect + restart context)
-     * 7. Return exit code
-     * ```
-     *
-     * **Exception Execution Flow (CRITICAL PATH)**:
-     * ```
-     * 1-4. Same as success path
-     * 5. Workflow throws exception
-     * 6. Exception captured in callback → stored_exception
-     * 7. ~ScopeGuard: fast cleanup (disconnect, cancel subscriptions)
-     * 8. ╔═══════════════════════════════════════════════════════════╗
-     *    ║ NEW PHASE: await_pending_operations executes              ║
-     *    ║ - Embedded in workflow before exit                        ║
-     *    ║ - Waits up to 5s for pending operations to complete       ║
-     *    ║ - Allows callbacks to finalize cleanly                    ║
-     *    ║ - Prevents callback-after-free and use-after-free bugs    ║
-     *    ║ - Then: std::rethrow_exception()                          ║
-     *    ╚═══════════════════════════════════════════════════════════╝
-     * 9. Exception propagated to caller WITH cleanup guaranteed
-     * ```
-     *
-     * **Architectural Rationale for await_pending_operations**:
-     *
-     * Problem: BiDi operations are fully asynchronous with 3 components:
-     * - Request sent to browser
-     * - Response received from browser (triggers callback)
-     * - Callback handler executes user code
-     *
-     * Without await_pending: Exception in workflow → immediate cleanup
-     *   → in-flight operations get destroyed → callbacks execute on
-     *   dangling pointers → segfault
-     *
-     * With await_pending: Exception in workflow → wait for callbacks
-     *   → clean completion → then cleanup → then rethrow
-     *
-     * **Exception Safety Guarantees**:
-     * - Basic: ScopeGuard ALWAYS runs destructor (noexcept)
-     * - Strong: run() is reusable (restart() restores io_context state)
-     * - Exception transparency: std::rethrow_exception() after cleanup
-     *
-     * **Architectural Tradeoff**:
-     * - PRO: Complete cleanup, no leaks, callbacks guaranteed to complete
-     * - PRO: Memory safety (no use-after-free, no callback-after-free)
-     * - PRO: Deterministic resource reclamation
-     * - CON: Exception propagation delayed by up to 5s (pending timeout)
-     * - CON: Cannot fail-fast in exception scenarios
-     *
-     * Tradeoff justification: Memory safety and resource correctness are
-     * non-negotiable. 5s latency on exception path is acceptable because
-     * exceptions represent failure scenarios, not hot paths.
-     *
-     * @tparam WorkflowFunc Coroutine function returning awaitable<int>
-     * @param workflow Async workflow to execute
-     * @return Exit code (0 = success, non-zero = failure)
-     *
-     * @throws std::exception Rethrows workflow exceptions after cleanup
-     * @throws std::runtime_error If Phase 1 (WebSocket connect) fails
-     *
-     * @example Basic workflow with error handling
-     * @code
-     * try {
-     *     return session.run([&]() -> boost::asio::awaitable<int> {
-     *         co_await session.navigate("https://example.com");
-     *         auto title = co_await session.get_title();
-     *         std::cout << "Title: " << title << "\n";
-     *         co_return 0;
-     *     });
-     * } catch (const std::exception &e) {
-     *     std::cerr << "Workflow or cleanup failed: " << e.what() << "\n";
-     *     return 1;
-     * }
-     * // ~ScopeGuard guaranteed even on exception
-     * @endcode
-     *
-     * @example Reusing session (run() is reusable)
-     * @code
-     * auto session = AutomationSession::start();
-     *
-     * // First workflow
-     * session.run([&]() -> boost::asio::awaitable<int> {
-     *     co_await session.navigate("https://site1.com");
-     *     co_return 0;
-     * });
-     *
-     * // Second workflow (restart() already called automatically)
-     * session.run([&]() -> boost::asio::awaitable<int> {
-     *     co_await session.navigate("https://site2.com");
-     *     co_return 0;
-     * });
-     * @endcode
-     *
-     * @note ScopeGuard pattern (RAII) guarantees deterministic cleanup
-     * @note await_pending_operations timeout is configurable (default: 10s)
-     * @see AWAIT_PENDING_OPERATIONS_DESIGN.md for detailed design rationale
-     * @see ScopeGuard internal implementation
-     * @see ClientGuard::cleanup() BiDi resource cleanup
-     * @see WorkflowExceptionDoesNotLeakPendings validation test
+     * Run one workflow and wait for pending commands up to the configured
+     * pending operations timeout. Commands still pending when the wait
+     * expires stay active on the session.
+     * Successful workflows reuse the BiDi connection and browsing context.
+     * If initialization or a workflow throws, the BiDi connection is closed
+     * before rethrowing. A later run reconnects to the owned HTTP session.
+     * Call run from outside the executor. Concurrent runs are rejected.
+     * When borrowing an io_context, the caller runs it throughout the session.
      */
     template <typename WorkflowFunc> auto run(WorkflowFunc &&workflow) -> int {
-        int exit_code = 1;
-        std::exception_ptr stored_exception;
-
-        runner_->arm_work(); // Ensure guard is held
-
-        // RAII scope guard: guarantee cleanup even if workflow throws
-        struct ScopeGuard {
-            AutomationSession *self;
-
-            explicit ScopeGuard(AutomationSession *session) : self(session) {}
-
-            ScopeGuard(const ScopeGuard &) = delete;
-            auto operator=(const ScopeGuard &) -> ScopeGuard & = delete;
-            ScopeGuard(ScopeGuard &&) = delete;
-            auto operator=(ScopeGuard &&) -> ScopeGuard & = delete;
-
-            /**
-             * @brief RAII destructor: guarantees deterministic cleanup
-             *
-             * **Cleanup Sequence** (always executed, regardless of errors):
-             *
-             * 1. Phase 1: ClientGuard.cleanup() - Fast BiDi disconnect
-             *    - Sends "session.end" command to BiDi server
-             *    - Cancels all active subscriptions
-             *    - Disconnects WebSocket connection
-             *    - Timing: 10-100ms (non-blocking)
-             *
-             * 2. Phase 2: runner_->restart() - Restore io_context state
-             *    - Resets io_context for potential next run() call
-             *    - Restores state after workflow execution
-             *    - Prepares for session reusability
-             *
-             * **IMPORTANT**: Only fast cleanup happens here!
-             * Pending operations are awaited BEFORE this point in the
-             * workflow itself (await_pending_operations), not in destructor.
-             *
-             * **Design Rationale**:
-             * - Destructor must be noexcept (C++ requirement)
-             * - Cannot wait for async operations in destructor (blocking)
-             * - await_pending is embedded in workflow for proper async handling
-             * - Destructor only performs synchronous cleanup
-             *
-             * @note Destructor is noexcept: captures and logs exceptions
-             * @note Guarantees cleanup even if both phases fail
-             */
-            ~ScopeGuard() {
-                // Phase 1: Clear all pending async operations and close
-                // WebSocket
-                if (self && self->client_guard_) {
-                    try {
-                        self->client_guard_->cleanup();
-                    } catch (const std::exception &e) {
-                        bidi::logging::log_error(
-                            std::string("cleanup() exception: ") + e.what());
-                    }
-                }
-                // Phase 2: Reset io_context to initial state for next run()
-                if (self && self->runner_) {
-                    try {
-                        self->runner_->restart();
-                        self->runner_->arm_work();
-                    } catch (const std::exception &e) {
-                        bidi::logging::log_error(
-                            std::string("restart() exception: ") + e.what());
-                    }
-                }
-            }
-        } scope_guard{this};
-
-        auto full_workflow = [this,
-                              workflow = std::forward<WorkflowFunc>(
-                                  workflow)]() -> boost::asio::awaitable<int> {
-            auto *self = this;
-
-            // Connect WebSocket if deferred from start()
-            if (!self->client_guard_ && !self->websocket_url_.empty()) {
-                bidi::logging::log_info("Connecting WebSocket: " +
-                                        self->websocket_url_);
-
-                // Connect WebSocket with co_await (proper async)
-                auto client =
-                    co_await ConnectionBuilder::to(self->websocket_url_)
-                        .use_existing_websocket(self->websocket_url_)
-                        .connect(self->runner_->get());
-
-                if (!client) {
-                    throw std::runtime_error(
-                        "Failed to establish BiDi WebSocket connection");
-                }
-
-                // Create default browsing context with co_await
-                auto context_id = co_await client->create_context();
-
-                if (context_id.empty()) {
-                    throw std::runtime_error(
-                        "Failed to create browsing context: empty context ID "
-                        "returned");
-                }
-
-                // Now fully initialized
-                self->client_guard_ = std::make_unique<ClientGuard>(client);
-                self->context_id_ = std::move(context_id);
-                self->websocket_url_.clear();
-                // Keep session_guard alive! Don't reset it!
-                // self->session_guard_.reset();
-
-                // Phase 1.5: Initialize network interception if enabled
-                if (self->config_.network.enable_network_intercept) {
-                    bidi::logging::log_info(
-                        "Initializing network interception for context=" +
-                        self->context_id_);
-
-                    // Convert config and create handler
-                    auto net_config_result = build_network_intercept_config(
-                        self->config_.network, self->context_id_);
-
-                    if (!net_config_result) {
-                        throw std::runtime_error(
-                            "Network configuration error: " +
-                            net_config_result.error());
-                    }
-
-                    self->network_handler_ =
-                        co_await NetworkInterceptHandler::create(
-                            client, *net_config_result);
-
-                    bidi::logging::log_info(
-                        "Network interception initialized successfully");
-                }
-
-                bidi::logging::log_info(
-                    "AutomationSession fully initialized: context=" +
-                    self->context_id_);
-            }
-
-            if (!self->client_guard_) {
-                throw std::runtime_error(
-                    "run() called without proper initialization from start()");
-            }
-
-            // Execute user workflow
-            std::exception_ptr stored_workflow_exception;
-            try {
-                co_return co_await workflow();
-            } catch (...) {
-                bidi::logging::log_error("Workflow execution failed");
-                stored_workflow_exception = std::current_exception();
-            }
-
-            if (!client_guard_) {
-                co_return -1;
-            }
-
-            auto client = client_guard_->client();
-
-            if (!client) {
-                co_return -1;
-            }
-
-            auto session = client->session();
-
-            if (!session) {
-                co_return -1;
-            }
-
-            co_await session->await_pending_operations_complete(
-                pending_operations_timeout);
-
-            if (stored_workflow_exception) {
-                std::rethrow_exception(stored_workflow_exception);
-            }
-
-            co_return -1;
-        };
-
-        boost::asio::co_spawn(
-            runner_->get(), std::move(full_workflow),
-            [this, &exit_code, &stored_exception](const std::exception_ptr &exc,
-                                                  int result) {
-                // Ensure io_context is released and stopped so
-                // runner_->get().run() (the blocking call below) will
-                // return after workflow completion.
-                try {
-                    if (exc) {
-                        try {
-                            std::rethrow_exception(exc);
-                        } catch (const std::exception &e) {
-                            bidi::logging::log_error(
-                                std::string("Workflow exception: ") + e.what());
-                        }
-                        stored_exception = exc;
-                        exit_code = 1;
-                    } else {
-                        exit_code = result;
-                    }
-                } catch (...) {
-                    // Preserve existing behavior: store exception and set
-                    // non-zero exit code.
-                    stored_exception = std::current_exception();
-                    exit_code = 1;
-                }
-
-                // Drop the work guard and request the io_context to stop.
-                // This unblocks any threads currently running
-                // io_context::run().
-                try {
-                    runner_->release_work();
-                    runner_->stop();
-                } catch (const std::exception &e) {
-                    bidi::logging::log_error(
-                        std::string("Failed to stop runner: ") + e.what());
-                }
-            });
-
-        // Execute workflow (blocking until completion)
-        runner_->get().run();
-
-        // ScopeGuard destructor runs here, ensuring cleanup always happens
-
-        if (stored_exception) {
-            std::rethrow_exception(stored_exception); // Let caller handle
+        if (!running_) {
+            throw std::logic_error("AutomationSession is closed");
+        }
+        if (running_->test_and_set(std::memory_order_acquire)) {
+            throw std::logic_error(
+                "AutomationSession already has an active workflow");
         }
 
-        return exit_code;
+        struct ReleaseRun {
+            std::atomic_flag &running;
+            ~ReleaseRun() { running.clear(std::memory_order_release); }
+        } release{*running_};
+
+        if (!runner_) {
+            throw std::logic_error("AutomationSession is closed");
+        }
+        if (runner_->get_executor().running_in_this_thread()) {
+            throw std::logic_error("AutomationSession::run requires a caller "
+                                   "outside its executor");
+        }
+
+        if (runner_->get().stopped()) {
+            throw std::logic_error("AutomationSession executor is stopped");
+        }
+
+        auto execute =
+            [this, workflow = std::forward<WorkflowFunc>(
+                       workflow)]() mutable -> boost::asio::awaitable<int> {
+            int result = 0;
+            std::exception_ptr workflow_error;
+            try {
+                co_await initialize_client();
+                result = co_await workflow();
+                co_await client_guard_->client()
+                    ->session()
+                    ->await_pending_operations_complete(
+                        config_.pending_operations_timeout);
+            } catch (...) {
+                workflow_error = std::current_exception();
+            }
+
+            if (workflow_error) {
+                try {
+                    co_await shutdown_client();
+                } catch (...) {
+                    logging::log_error(
+                        "AutomationSession cleanup after workflow failure", {},
+                        std::current_exception());
+                }
+                std::rethrow_exception(workflow_error);
+            }
+            co_return result;
+        };
+
+        return boost::asio::co_spawn(runner_->get(), std::move(execute),
+                                     boost::asio::use_future)
+            .get();
     }
 
     /**
@@ -1029,11 +781,13 @@ class AutomationSession {
      * @brief Explicitly cleanup BiDi resources (subscriptions, connections)
      *
      * Can be called before destruction for early cleanup. Safe to call
-     * multiple times (idempotent).
+     * multiple times (idempotent) from outside the session's executor while
+     * no workflow is active.
      *
-     * @note Automatically called by destructor via ClientGuard
+     * Destruction from the session's executor defers cleanup. A borrowed
+     * context must remain alive until this cleanup finishes.
      */
-    void cleanup() noexcept { client_guard_->cleanup(); }
+    void cleanup() noexcept;
 
     /**
      * @brief Check if cleanup has been completed
@@ -1041,7 +795,7 @@ class AutomationSession {
      * @return true if cleanup() has been called
      */
     [[nodiscard]] auto is_cleaned_up() const noexcept -> bool {
-        return client_guard_->is_cleaned_up();
+        return !runner_;
     }
 
     /**
@@ -1102,7 +856,7 @@ class AutomationSession {
      *
      * **Safety Guidelines:**
      * - Never call io_context.stop() manually (managed by runner_)
-     * - Never call io_context.restart() manually (managed by runner_)
+     * - Keep an external io_context running through cleanup
      * - Always use boost::asio::detached for fire-and-forget spawns
      * - Be aware that custom operations extend session lifetime
      * - Ensure custom operations complete before session destruction
@@ -1140,99 +894,26 @@ class AutomationSession {
 
     // Movable but not copyable
     AutomationSession(AutomationSession &&) = default;
-    auto operator=(AutomationSession &&) -> AutomationSession & = default;
+    auto operator=(AutomationSession &&) -> AutomationSession &;
     AutomationSession(const AutomationSession &) = delete;
     auto operator=(const AutomationSession &) -> AutomationSession & = delete;
 
-    // Explicit destructor: ensures cleanup before member destruction
-    /**
-     * @brief Explicit destructor (RAII cleanup)
-     *
-     * **ARCHITECTURE**: Destructor guarantees BiDi resource cleanup but
-     * **INTENTIONALLY** does NOT stop io_context.
-     *
-     * **Why Not Stop io_context?**
-     *
-     * Rationale: There may be pending async operations that still need to run:
-     * - BiDi subscriptions in cleanup phase
-     * - Finalization of async operations
-     * - Pending callbacks that must complete
-     * - WebSocket graceful shutdown sequence
-     *
-     * **Design Decision**: io_context will only stop when IoContextRunner is
-     * destroyed (RAII), which happens AFTER AutomationSession destruction.
-     *
-     * **Cleanup Performed** (in this destructor):
-     * 1. ClientGuard.cleanup() - Disconnect BiDi WebSocket
-     *    - Sends "session.end" command to BiDi server
-     *    - Cancels all active subscriptions
-     *    - Closes WebSocket connection
-     * 2. **Does NOT** stop io_context (deferred to runner_ destruction)
-     * 3. **Does NOT** halt background thread (managed by runner_)
-     *
-     * **Exception Safety Guarantees**:
-     * - Destructor is noexcept: captures exceptions and logs them
-     * - Safe destruction even if cleanup fails
-     * - Never throws (C++ destructor contract)
-     * - Logging instead of propagation for diagnostic purposes
-     *
-     * **Critical Destruction Sequence** (member destruction order):
-     * ```
-     * 1. ~AutomationSession() - BiDi cleanup (this destructor)
-     * 2. ~network_handler_ - Network intercept cleanup
-     * 3. ~client_guard_ - Client resource release
-     * 4. ~runner_ (~IoContextRunner) - Stops io_context, joins thread
-     * 5. ~session_guard_ (~SessionGuard) - HTTP session cleanup
-     * ```
-     *
-     * **Why This Order Matters**:
-     * - BiDi must disconnect before io_context stops (graceful shutdown)
-     * - io_context must stop before thread joins (prevents blocking)
-     * - HTTP session must cleanup after thread stops (final cleanup)
-     *
-     * **Performance Characteristics**:
-     * - Non-blocking (returns immediately)
-     * - Actual cleanup happens asynchronously on background thread
-     * - Async operations may continue briefly after destructor returns
-     * - Final completion guaranteed by runner_ destruction
-     *
-     * @see ClientGuard::cleanup() for BiDi cleanup details
-     * @see IoContextRunner for thread lifecycle management
-     * @see SessionGuard for HTTP cleanup
-     * @note Never blocks main thread
-     * @note Async operations may continue briefly after destructor
-     * @note Full cleanup completion guaranteed by member destruction order
-     */
-    ~AutomationSession() {
-        // Cleanup BiDi session (disconnect WebSocket, clear subscriptions)
-        // NOTE: Only cleanup client, NOT io_context
-        // The io_context thread should continue running until explicitly
-        // stopped
-        if (client_guard_) {
-            try {
-                client_guard_->cleanup();
-            } catch (const std::exception &e) {
-                bidi::logging::log_error(
-                    std::string(
-                        "AutomationSession destructor cleanup failed: ") +
-                    e.what());
-            }
-        }
-        // NOTE: Do NOT call runner_->stop() here
-        // The io_context should remain alive for pending async operations
-        // It will be stopped when the IoContextRunner is destroyed (RAII)
-    }
+    ~AutomationSession() noexcept;
 
-    static constexpr std::chrono::milliseconds DEFAULT_CLEANUP_TIMEOUT{10000};
+    static constexpr auto DEFAULT_CLEANUP_TIMEOUT =
+        AutomationSessionConfig::default_pending_operations_timeout;
 
     void set_pending_operations_timeout(std::chrono::milliseconds timeout) {
-        assert(timeout.count() >= 0 && "Timeout must be non-negative");
-        pending_operations_timeout = timeout;
+        if (timeout < std::chrono::milliseconds::zero()) {
+            throw std::invalid_argument(
+                "Pending operations timeout must be non-negative");
+        }
+        config_.pending_operations_timeout = timeout;
     }
 
-    [[nodiscard]] auto
-    get_pending_operations_timeout() const -> std::chrono::milliseconds {
-        return pending_operations_timeout;
+    [[nodiscard]] auto get_pending_operations_timeout() const
+        -> std::chrono::milliseconds {
+        return config_.pending_operations_timeout;
     }
 
   private:
@@ -1243,23 +924,38 @@ class AutomationSession {
                       std::shared_ptr<SessionGuard> session_guard,
                       AutomationSessionConfig config);
 
-    // Phase 2: Full initialization (after WebSocket connect)
-    AutomationSession(std::unique_ptr<IoContextRunner> runner,
-                      std::unique_ptr<ClientGuard> client_guard,
-                      std::string context_id, AutomationSessionConfig config);
+    auto initialize_client() -> boost::asio::awaitable<void>;
+    auto set_cache_behavior(bool bypass, std::chrono::milliseconds timeout)
+        -> boost::asio::awaitable<void>;
+    auto shutdown_client() -> boost::asio::awaitable<void>;
+    void shutdown_client_blocking() noexcept;
+    void release_client() noexcept;
+    void release_resources() noexcept;
+    static auto run_element_wait(std::shared_ptr<Client> client,
+                                 std::string context,
+                                 boost::json::array arguments,
+                                 std::chrono::milliseconds timeout,
+                                 Task<bool> result, std::source_location loc)
+        -> boost::asio::awaitable<void>;
+    static auto release_element_wait(std::shared_ptr<core::BiDiSession> session,
+                                     std::string realm, std::string handle,
+                                     bool cancel, std::source_location loc)
+        -> boost::asio::awaitable<void>;
 
-    std::chrono::milliseconds pending_operations_timeout{
-        DEFAULT_CLEANUP_TIMEOUT};
+    std::unique_ptr<std::atomic_flag> running_{
+        std::make_unique<std::atomic_flag>()};
     std::unique_ptr<IoContextRunner> runner_;
     std::unique_ptr<ClientGuard> client_guard_;
     std::string context_id_;
 
-    // Deferred WebSocket connection (populated by start(), consumed by run())
+    // WebSocket endpoint for the lifetime of the owned HTTP session.
     std::string websocket_url_;
     std::shared_ptr<SessionGuard> session_guard_;
 
     // Session configuration (stored for reference and Phase 1 application)
     AutomationSessionConfig config_;
+    std::vector<std::string> preload_script_ids_;
+    Client::Subscription configured_events_;
 
     // Network intercept handler (RAII cleanup, created in run() if enabled)
     std::shared_ptr<NetworkInterceptHandler> network_handler_;

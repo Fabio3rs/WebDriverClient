@@ -402,6 +402,16 @@ TEST_F(NetworkInterceptBiDiTest, RemoveIntercept) {
             throw std::runtime_error(
                 "Second intercept ocorreu quando não deveria");
         }
+
+        auto externally_removed =
+            co_await bidi::NetworkInterceptHandler::create(client_ptr, config);
+        if (!externally_removed) {
+            throw std::runtime_error("Failed to install second intercept");
+        }
+        co_await client_ptr->remove_intercept(
+            externally_removed->intercept_id())();
+        co_await externally_removed->cleanup()();
+        EXPECT_FALSE(externally_removed->is_active());
         finished.store(true);
         co_return;
     };

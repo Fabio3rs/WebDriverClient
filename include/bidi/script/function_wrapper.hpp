@@ -8,8 +8,8 @@
  */
 
 #include "bidi/client.hpp"
+#include "bidi/script/extraction.hpp"
 #include "bidi/script/marshalling.hpp"
-#include <boost/json/serialize.hpp>
 #include <format>
 #include <memory>
 #include <stdexcept>
@@ -52,34 +52,16 @@ template <typename Result, typename... Args> struct FunctionBidi {
         auto res = client->call_function(function_declaration, context_id,
                                          args_array, policy);
 
-        return res.map([this](const script::ScriptEvalOutcome &outcome) {
-            if (outcome.has_exception()) {
-                throw script::ScriptEvaluateException(*outcome.exception);
-            }
-
-            if (!outcome.result.is_object()) {
-                throw std::runtime_error(
-                    std::format("Unexpected result type; Result: {}",
-                                boost::json::serialize(outcome.result)));
-            }
-
-            auto object = outcome.result.get_object();
-            auto result = object.at("result").get_object();
-
+        return res.map([declaration = function_declaration](
+                           const script::ScriptEvalOutcome &outcome) {
             try {
-                auto value = result.at("value");
-                return boost::json::value_to<Result>(value);
-            } catch (const std::out_of_range &e) {
-                throw std::runtime_error(
-                    std::format("Result object for function {} missing "
-                                "expected fields: {}; Result: {}",
-                                function_declaration, e.what(),
-                                boost::json::serialize(outcome.result)));
+                return extract_value_from_outcome<Result>(outcome);
+            } catch (const script::ScriptEvaluateException &) {
+                throw;
             } catch (const std::exception &e) {
-                throw std::runtime_error(std::format(
-                    "Failed to convert result of function {}: {}; Result: {}",
-                    function_declaration, e.what(),
-                    boost::json::serialize(outcome.result)));
+                throw std::runtime_error(
+                    std::format("Failed to convert result of function {}: {}",
+                                declaration, e.what()));
             }
         });
     }

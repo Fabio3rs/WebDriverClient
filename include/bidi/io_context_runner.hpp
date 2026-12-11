@@ -8,24 +8,29 @@
 
 namespace bidi {
 
+class AutomationSession;
+
 // IoContextRunner: RAII helper that starts an io_context in a background
 // thread.
 // - Keeps io_context alive via work_guard
 // - Exposes executor for creating tasks
 // - Joins thread on destruction
-// - Provides guard control for AutomationSession::run() workflow
+// - Borrows an externally driven io_context when supplied by the caller
 class IoContextRunner {
   public:
     IoContextRunner()
-        : ioc_(std::make_shared<boost::asio::io_context>()),
-          work_guard_(boost::asio::make_work_guard(*ioc_)),
-          thread_([ioc = ioc_]() mutable {
+        : owned_(std::make_shared<boost::asio::io_context>()),
+          ioc_(owned_.get()), work_guard_(boost::asio::make_work_guard(*ioc_)),
+          thread_([ioc = ioc_] {
               try {
                   ioc->run();
               } catch (const std::exception &ex) {
                   // Logging is intentionally minimal to avoid header dependency
               }
           }) {}
+
+    explicit IoContextRunner(boost::asio::io_context &external) noexcept
+        : ioc_(&external) {}
 
     explicit IoContextRunner(std::size_t threads) : IoContextRunner() {
         try {
@@ -42,15 +47,19 @@ class IoContextRunner {
                     worker.join();
                 }
             }
+            if (thread_.joinable()) {
+                thread_.join();
+            }
             throw;
         }
     }
 
     ~IoContextRunner() {
-        work_guard_.reset();
-        if (ioc_) {
-            ioc_->stop();
+        if (!owned_) {
+            return;
         }
+        work_guard_.reset();
+        ioc_->stop();
         if (thread_.joinable()) {
             thread_.join();
         }
@@ -80,9 +89,8 @@ class IoContextRunner {
         return ioc_->get_executor();
     }
 
-    // Guard control for AutomationSession::run() workflow
     void arm_work() {
-        if (!work_guard_) {
+        if (owned_ && !work_guard_) {
             work_guard_.emplace(boost::asio::make_work_guard(*ioc_));
         }
     }
@@ -90,19 +98,16 @@ class IoContextRunner {
     void release_work() { work_guard_.reset(); }
 
     void stop() {
-        if (ioc_) {
+        if (owned_) {
             ioc_->stop();
         }
     }
 
-    void restart() {
-        if (ioc_) {
-            ioc_->restart();
-        }
-    }
-
   private:
-    std::shared_ptr<boost::asio::io_context> ioc_;
+    friend class AutomationSession;
+
+    std::shared_ptr<boost::asio::io_context> owned_;
+    boost::asio::io_context *ioc_;
     std::optional<boost::asio::executor_work_guard<
         boost::asio::io_context::executor_type>>
         work_guard_;

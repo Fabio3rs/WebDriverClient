@@ -225,7 +225,7 @@ class AutomationSessionBuilder {
         script::script_eval_policy policy) && -> AutomationSessionBuilder;
 
     /**
-     * @brief Set timeout for pending operations during cleanup
+     * @brief Set timeout for waiting on pending operations
      *
      * @param timeout Duration to wait for pending operations
      * @return Builder for chaining
@@ -438,12 +438,13 @@ class AutomationSessionBuilder {
      *
      * @example
      * @code
-     * builder.with_before_request_handler([](const auto& params) {
-     *     if (params.base.request.url.contains("tracking")) {
-     *         return RequestResolution{.action = InterceptAction::Fail};
-     *     }
-     *     return RequestResolution{.action = InterceptAction::Continue};
-     * });
+     * builder.enable_network_intercept().with_before_request_handler(
+     *     [](const auto& params) {
+     *         if (params.request.url.contains("tracking")) {
+     *             return RequestResolution{.action = InterceptAction::Fail};
+     *         }
+     *         return RequestResolution{.action = InterceptAction::Continue};
+     *     });
      * @endcode
      */
     template <BeforeRequestCallable F>
@@ -549,8 +550,8 @@ class AutomationSessionBuilder {
     /**
      * @brief Bypass HTTP cache
      *
-     * Forces fresh fetches for all requests (useful for testing).
-     * **Automatically enables network interception**.
+     * Disables the browser cache for the session's browsing context and its
+     * descendant frames using network.setCacheBehavior.
      *
      * @return Builder for chaining
      */

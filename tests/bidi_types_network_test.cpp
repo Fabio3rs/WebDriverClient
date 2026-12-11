@@ -400,6 +400,57 @@ TEST(BidiTypesNetwork, ResponseDataWithAuthChallenges) {
     EXPECT_EQ((*resp.auth_challenges)[1].scheme, "Digest");
 }
 
+TEST(BidiTypesNetwork, DecodesAuthChallengeWithUnknownResponseSizes) {
+    auto event = boost::json::parse(R"({
+        "context": "fixture-context",
+        "isBlocked": true,
+        "redirectCount": 0,
+        "request": {"request": "fixture-request"},
+        "timestamp": 1000,
+        "intercepts": ["fixture-intercept"],
+        "response": {
+            "url": "http://127.0.0.1/protected",
+            "protocol": "http/1.1",
+            "status": 401,
+            "statusText": "Unauthorized",
+            "fromCache": false,
+            "headers": [],
+            "mimeType": "text/html",
+            "bytesReceived": 0,
+            "headersSize": null,
+            "bodySize": null,
+            "content": {"size": 0},
+            "authChallenges": [{"scheme": "basic", "realm": "fixture"}]
+        }
+    })");
+    const auto params = boost::json::value_to<AuthRequiredParameters>(event);
+    EXPECT_TRUE(params.base.is_blocked);
+    EXPECT_EQ(params.base.request, "fixture-request");
+    EXPECT_EQ(params.response.status, 401U);
+    EXPECT_FALSE(params.response.headers_size);
+    EXPECT_FALSE(params.response.body_size);
+    EXPECT_EQ(
+        params.response.auth_challenges,
+        (std::vector<AuthChallenge>{{.scheme = "basic", .realm = "fixture"}}));
+
+    auto &response = event.as_object().at("response").as_object();
+    response.at("headersSize") = 128;
+    response.at("bodySize") = 0;
+    response.erase("authChallenges");
+    const auto known =
+        boost::json::value_to<ResponseData>(event.as_object().at("response"));
+    EXPECT_EQ(known.headers_size, 128U);
+    EXPECT_EQ(known.body_size, 0U);
+    EXPECT_FALSE(known.auth_challenges);
+
+    response.at("status") = -1;
+    const auto early = boost::json::value_to<AuthRequiredParameters>(event);
+    EXPECT_EQ(early.response.status, 0U);
+    EXPECT_THROW(
+        boost::json::value_to<ResponseData>(event.as_object().at("response")),
+        std::exception);
+}
+
 TEST(BidiTypesNetwork, ResponseDataWithContent) {
     ResponseData resp;
     resp.url = "https://example.com";

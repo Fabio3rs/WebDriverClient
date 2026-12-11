@@ -324,16 +324,12 @@ auto AutomationSessionBuilder::bypass_cache()
     AutomationSessionBuilder copy = *this;
     copy.config_.network.cache_behavior =
         NetworkConfiguration::CacheBehavior::bypass;
-    // Automatically enable network interception
-    copy.config_.network.enable_network_intercept = true;
     return copy;
 }
 
 auto AutomationSessionBuilder::bypass_cache() && -> AutomationSessionBuilder {
     config_.network.cache_behavior =
         NetworkConfiguration::CacheBehavior::bypass;
-    // Automatically enable network interception
-    config_.network.enable_network_intercept = true;
     return std::move(*this);
 }
 

@@ -12,6 +12,41 @@ using namespace std::chrono_literals;
 
 namespace bidi::testing {
 
+TEST(BiDiGracefulShutdown, CleanupFromSystemStrandDoesNotWaitForItself) {
+    namespace net = boost::asio;
+    auto session = std::make_shared<core::BiDiSession>();
+    auto client = std::make_shared<Client>(session);
+    session->set_transport_sender([](const std::string &,
+                                     const boost::json::object &,
+                                     std::chrono::milliseconds, auto) {});
+
+    std::promise<core::ParsedResponse> cancelled;
+    auto response = cancelled.get_future();
+    session->send_command(
+        "test.pending", {},
+        [promise = std::make_shared<std::promise<core::ParsedResponse>>(
+             std::move(cancelled))](core::ParsedResponse result) {
+            promise->set_value(std::move(result));
+        },
+        10s);
+
+    std::promise<std::chrono::steady_clock::duration> returned;
+    auto duration = returned.get_future();
+    net::post(session->get_executor(),
+              [guard = ClientGuard(std::move(client)),
+               returned = std::move(returned)]() mutable {
+                  const auto start = std::chrono::steady_clock::now();
+                  guard.cleanup_graceful(0ms);
+                  EXPECT_TRUE(guard.is_cleaned_up());
+                  returned.set_value(std::chrono::steady_clock::now() - start);
+              });
+
+    ASSERT_EQ(duration.wait_for(5s), std::future_status::ready);
+    EXPECT_LT(duration.get(), 1s);
+    ASSERT_EQ(response.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(response.get().error_code_raw, "shutdown");
+}
+
 // Helper: create a fake client with a session that will have pending responses.
 // For this unit test we keep things lightweight: we simulate a session where
 // pending_responses_ is modified via the public API (if available) or we
