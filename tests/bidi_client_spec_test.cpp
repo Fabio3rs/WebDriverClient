@@ -3,13 +3,13 @@
 // evento. Se algum comportamento observado divergir da spec, o teste falha
 // explicitamente para forçar correção no código de produção.
 
-#include "bidi/client.hpp"
-#include "bidi/core.hpp"
-#include "bidi/script/extraction.hpp"
-#include "bidi/script/function_wrapper.hpp"
-#include "bidi_methods.hpp"
+import webdriverclient.bidi.client;
+import webdriverclient.bidi.core;
+import webdriverclient.bidi.script.extraction;
+import webdriverclient.bidi.script.function_wrapper;
+import webdriverclient.bidi.ids;
 #include <boost/describe/class.hpp>
-#include <boost/json.hpp>
+import webdriverclient.deps.boost;
 #include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
@@ -289,8 +289,8 @@ TEST(BidiClientSpec, PolicyAwareScriptFailuresIdentifyTheirCommand) {
     auto evaluate = client.evaluate("42", "context", policy);
     auto call_function =
         client.call_function("() => 42", "context", {}, policy);
-    auto evaluation = net::co_spawn(io, evaluate(), net::use_future);
-    auto call = net::co_spawn(io, call_function(), net::use_future);
+    auto evaluation = net::co_spawn(io, evaluate(), net::use_future_t<>{});
+    auto call = net::co_spawn(io, call_function(), net::use_future_t<>{});
     io.run();
 
     const auto expect_failure = [](auto &future, std::string_view method) {
@@ -335,11 +335,11 @@ TEST(BidiClientSpec, FunctionCallOwnsItsDiagnosticDeclaration) {
     auto operation = caller();
     caller.function_declaration = replacement;
     auto result =
-        boost::asio::co_spawn(io, operation(), boost::asio::use_future);
+        boost::asio::co_spawn(io, operation(), boost::asio::use_future_t<>{});
     auto detached = bidi::script::make_function_caller<int>(
         client, "fixture-context", std::string(declaration))();
     auto detached_result =
-        boost::asio::co_spawn(io, detached(), boost::asio::use_future);
+        boost::asio::co_spawn(io, detached(), boost::asio::use_future_t<>{});
     io.run();
 
     auto expect_original_declaration = [&](std::future<int> &pending) {
@@ -405,7 +405,7 @@ TEST(BidiClientSpec, LazyTokenOwnsArenaBackedCommandParameters) {
         boost::json::object params{boost::json::storage_ptr{&arena}};
         params["nested"] = boost::json::array{"arena payload"};
         return client->async_send(std::string{"test.echo"}, std::move(params),
-                                  net::use_awaitable);
+                                  net::use_awaitable_t<>{});
     }();
     io.poll();
     EXPECT_EQ(sends, 0);

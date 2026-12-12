@@ -1,6 +1,6 @@
-#include "bidi/automation_session.hpp"
-#include "bidi/automation_session_builder.hpp"
-#include "bidi/session_threaded.hpp"
+import webdriverclient.bidi.automation_session;
+import webdriverclient.bidi.automation_session_builder;
+import webdriverclient.bidi.session_threaded;
 #include "test_http_server.hpp"
 
 #include <gtest/gtest.h>
@@ -32,13 +32,13 @@ auto serve_bidi_connection(tcp::acceptor &acceptor,
                            std::string_view rejected_method = {})
     -> net::awaitable<void> {
     ws::stream<tcp::socket> peer(
-        co_await acceptor.async_accept(net::use_awaitable));
+        co_await acceptor.async_accept(net::use_awaitable_t<>{}));
     peer.control_callback([&](ws::frame_type type, beast::string_view) {
         if (type == ws::frame_type::close) {
             ++close_frames;
         }
     });
-    co_await peer.async_accept(net::use_awaitable);
+    co_await peer.async_accept(net::use_awaitable_t<>{});
 
     beast::flat_buffer buffer;
     int subscription_requests = 0;
@@ -48,8 +48,8 @@ auto serve_bidi_connection(tcp::acceptor &acceptor,
     bool context_open = false;
     for (;;) {
         boost::system::error_code ec;
-        co_await peer.async_read(buffer,
-                                 net::redirect_error(net::use_awaitable, ec));
+        co_await peer.async_read(
+            buffer, net::redirect_error(net::use_awaitable_t<>{}, ec));
         if (ec) {
             EXPECT_EQ(ec, ws::error::closed);
             EXPECT_FALSE(preload_active);
@@ -70,7 +70,7 @@ auto serve_bidi_connection(tcp::acceptor &acceptor,
                 {"error", "unknown error"},
                 {"message", "fixture rejected initialization"}});
             co_await peer.async_write(net::buffer(response),
-                                      net::use_awaitable);
+                                      net::use_awaitable_t<>{});
             continue;
         }
         boost::json::object result;
@@ -99,9 +99,9 @@ auto serve_bidi_connection(tcp::acceptor &acceptor,
                     installing->fulfill();
                     installing.reset();
                 }
-                net::steady_timer delay(co_await net::this_coro::executor,
+                net::steady_timer delay(co_await net::this_coro::executor_t{},
                                         25ms);
-                co_await delay.async_wait(net::use_awaitable);
+                co_await delay.async_wait(net::use_awaitable_t<>{});
                 result = {{"type", "success"},
                           {"realm", "fixture-realm"},
                           {"result",
@@ -179,8 +179,9 @@ auto serve_bidi_connection(tcp::acceptor &acceptor,
         } else if (method == "test.subscriptionCount") {
             result["count"] = subscription_requests;
         } else if (method == "test.delayedReply") {
-            net::steady_timer delay(co_await net::this_coro::executor, 25ms);
-            co_await delay.async_wait(net::use_awaitable);
+            net::steady_timer delay(co_await net::this_coro::executor_t{},
+                                    25ms);
+            co_await delay.async_wait(net::use_awaitable_t<>{});
         } else {
             ADD_FAILURE() << "Unexpected BiDi command " << method;
         }
@@ -195,7 +196,8 @@ auto serve_bidi_connection(tcp::acceptor &acceptor,
                 : boost::json::object{{"type", "success"},
                                       {"id", command.at("id")},
                                       {"result", std::move(result)}});
-        co_await peer.async_write(net::buffer(response), net::use_awaitable);
+        co_await peer.async_write(net::buffer(response),
+                                  net::use_awaitable_t<>{});
 
         if (!expect_configuration && method == "session.subscribe") {
             for (auto sequence : {1, 2}) {
@@ -204,7 +206,7 @@ auto serve_bidi_connection(tcp::acceptor &acceptor,
                     {"method", "log.entryAdded"},
                     {"params", boost::json::object{{"sequence", sequence}}}});
                 co_await peer.async_write(net::buffer(event),
-                                          net::use_awaitable);
+                                          net::use_awaitable_t<>{});
             }
         }
     }
@@ -629,7 +631,7 @@ TEST(AutomationSessionLifecycle, ReleasedOnExecutorClosesBeforeHttpDelete) {
         std::atomic<int> close_frames{0};
         auto closed = net::co_spawn(
             fixture_io, serve_bidi_connection(acceptor, close_frames),
-            net::use_future);
+            net::use_future_t<>{});
         const auto endpoint = "ws://127.0.0.1:" +
                               std::to_string(acceptor.local_endpoint().port());
         std::jthread fixture_thread([&] { fixture_io.run_for(5s); });
@@ -1006,7 +1008,7 @@ TEST(AutomationSessionLifecycle, ThreadedAdapterUsesSharedWebSocketLifecycle) {
     std::atomic<int> close_frames{0};
     auto closed =
         net::co_spawn(fixture_io, serve_bidi_connection(acceptor, close_frames),
-                      net::use_future);
+                      net::use_future_t<>{});
     std::jthread fixture_thread([&] { fixture_io.run_for(10s); });
     const auto endpoint =
         "ws://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
@@ -1026,7 +1028,7 @@ TEST(AutomationSessionLifecycle, ThreadedAdapterUsesSharedWebSocketLifecycle) {
         return client->send_command_awaitable("test.echo", std::move(params));
     }();
     auto response = net::co_spawn(threading->get_io_executor(),
-                                  std::move(operation), net::use_future);
+                                  std::move(operation), net::use_future_t<>{});
     ASSERT_EQ(response.wait_for(5s), std::future_status::ready);
     EXPECT_EQ(
         response.get(),
@@ -1058,7 +1060,7 @@ TEST(AutomationSessionLifecycle, AdapterReleasedOnCpuDrainsItsConnection) {
     std::atomic<int> close_frames{0};
     auto closed =
         net::co_spawn(fixture_io, serve_bidi_connection(acceptor, close_frames),
-                      net::use_future);
+                      net::use_future_t<>{});
     std::jthread fixture_thread([&] { fixture_io.run_for(10s); });
     const auto endpoint =
         "ws://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
@@ -1121,7 +1123,7 @@ TEST(AutomationSessionLifecycle, ThreadedAdapterPreservesCallbackState) {
     std::atomic<int> close_frames{0};
     auto closed =
         net::co_spawn(fixture_io, serve_bidi_connection(acceptor, close_frames),
-                      net::use_future);
+                      net::use_future_t<>{});
     std::jthread fixture_thread([&] { fixture_io.run_for(10s); });
 
     auto threading = std::make_shared<core::ThreadingContext>(2, 2);
@@ -1162,7 +1164,7 @@ TEST(AutomationSessionLifecycle, ThreadedAdapterCancelsBeforeWireSubscription) {
     std::atomic<int> close_frames{0};
     auto closed =
         net::co_spawn(fixture_io, serve_bidi_connection(acceptor, close_frames),
-                      net::use_future);
+                      net::use_future_t<>{});
     std::jthread fixture_thread([&] { fixture_io.run_for(10s); });
 
     auto threading = std::make_shared<core::ThreadingContext>(1, 1);

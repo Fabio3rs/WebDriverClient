@@ -43,7 +43,7 @@ This project is currently in active development. Key implications:
 ### Prerequisites
 ```bash
 sudo apt-get install build-essential cmake clang-15 clang-tidy-15 clang-format ninja-build
-sudo apt-get install libcurl4 libcurl4-openssl-dev libpoco-dev libgtest-dev googletest
+sudo apt-get install libcurl4 libcurl4-openssl-dev nlohmann-json3-dev libgtest-dev googletest
 sudo apt-get install python3-pip chromium-chromedriver
 ```
 
@@ -58,7 +58,7 @@ cmake --build . -j$(nproc)
 **Note**: This build configuration is prepared for future production deployments. Currently, the project is in development.
 
 ```bash
-sudo apt install libcurl4-openssl-dev libboost-all-dev libpoco-dev
+sudo apt install libcurl4-openssl-dev libboost-all-dev nlohmann-json3-dev
 mkdir build && cd build
 export CC=$(which clang-15)
 export CXX=$(which clang++-15)
@@ -122,7 +122,6 @@ find src/ -name "*.cpp" -o -name "*.hpp" | xargs clang-format -i
 
 - `WEBDRIVER_USE_CONAN`: Use Conan package manager (default: OFF)
 - `WEBDRIVER_USE_BOOST`: Enable Boost for BiDi protocol (default: ON, required)
-- `WEBDRIVER_USE_POCO`: Use Poco libraries (default: ON)
 - `WEBDRIVER_BUILD_SHARED`: Build shared library (default: OFF)
 - `WEBDRIVER_BUILD_EXAMPLES`: Build examples (default: ON when standalone)
 - `WEBDRIVER_BUILD_TESTS`: Build tests (default: ON when standalone)
@@ -636,7 +635,6 @@ target_link_libraries(myapp WebDriverClient::webdriverclientcpp)
 ### Feature Detection Macros
 Available to library consumers:
 - `WEBDRIVER_HAS_BOOST`: Boost.Asio/JSON available
-- `WEBDRIVER_HAS_POCO`: Poco libraries available
 - `WEBDRIVER_HAS_CONAN`: Built with Conan
 - `WEBDRIVER_HAS_NLOHMANN_JSON`: nlohmann_json available
 
@@ -1018,11 +1016,10 @@ ioc.run();  // Blocks until all work completes
 
 **Required:**
 - libcurl (HTTP handshake)
+- nlohmann_json (Classic JSON)
 - Boost (system, thread, json; coroutine if available)
 
 **Optional:**
-- Poco (Foundation, JSON, Net, NetSSL, Crypto)
-- nlohmann_json (header-only, experimental backend)
 - GoogleTest (for tests)
 
 ## Compiler Support

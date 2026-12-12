@@ -1,7 +1,7 @@
 // tests/bidi_types_storage_log_test.cpp - Unit tests for storage and log types
-#include "bidi/types/log.hpp"
-#include "bidi/types/storage.hpp"
-#include <boost/json.hpp>
+import webdriverclient.bidi.types.log;
+import webdriverclient.bidi.types.storage;
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 
 // ==================== Storage Module Tests ====================

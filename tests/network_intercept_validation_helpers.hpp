@@ -1,7 +1,7 @@
 // Declarations for test helpers used to validate network interception via JS
 #pragma once
 
-#include "bidi/client.hpp"
+import webdriverclient.bidi.client;
 #include <memory>
 #include <string>
 #include <vector>

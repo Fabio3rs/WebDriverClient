@@ -1,8 +1,8 @@
-#include "bidi/automation_session.hpp"
-#include "bidi/automation_session_builder.hpp"
-#include "bidi/logging.hpp"
+import webdriverclient.bidi.automation_session;
+import webdriverclient.bidi.automation_session_builder;
+import webdriverclient.logging;
 
-#include <boost/asio/awaitable.hpp>
+import webdriverclient.deps.boost;
 #include <format>
 #include <iostream>
 #include <string>

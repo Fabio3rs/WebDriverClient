@@ -1,5 +1,5 @@
-#include <bidi/logging.hpp>
-#include <boost/json.hpp>
+import webdriverclient.logging;
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 
 using namespace bidi::logging;

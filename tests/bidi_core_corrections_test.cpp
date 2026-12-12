@@ -1,4 +1,4 @@
-#include "bidi/core.hpp"
+import webdriverclient.bidi.core;
 #include <gtest/gtest.h>
 
 using namespace bidi::core;

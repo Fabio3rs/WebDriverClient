@@ -1,6 +1,6 @@
 #pragma once
 
-#include <boost/asio/io_context.hpp>
+import webdriverclient.deps.boost;
 
 #include <cstddef>
 #include <thread>

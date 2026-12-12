@@ -6,7 +6,7 @@
 #include <nlohmann/json.hpp>
 #include <string>
 
-#include "WebDriverClient.hpp"
+import webdriverclient.classic;
 #include "test_http_server.hpp"
 
 using json = nlohmann::json;

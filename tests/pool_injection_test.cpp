@@ -1,6 +1,6 @@
-#include "asyncx.hpp"
+import webdriverclient.asyncx;
 #include <atomic>
-#include <boost/asio/thread_pool.hpp>
+import webdriverclient.deps.boost;
 #include <future>
 #include <gtest/gtest.h>
 #include <thread>
@@ -165,7 +165,7 @@ TEST(PoolInjection, VoidFutureCompletesOnObserverExecutor) {
     auto future = std::async(std::launch::deferred, [] {});
     auto task = asyncx::Async<void>::from_future(io.get_executor(),
                                                  std::move(future), pool);
-    auto done = task(boost::asio::use_future);
+    auto done = task(boost::asio::use_future_t<>{});
     io.run_for(2s);
     ASSERT_EQ(done.wait_for(0ms), std::future_status::ready);
     EXPECT_NO_THROW(done.get());

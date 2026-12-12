@@ -7,9 +7,11 @@
  */
 
 #include "network_intercept_validation_helpers.hpp"
-#include "bidi/client.hpp"
-#include <bidi/commands/util.hpp>
+import webdriverclient.bidi.client;
+import webdriverclient.bidi.commands.util;
+#include <algorithm>
 #include <cassert>
+#include <iostream>
 #include <memory>
 #include <vector>
 

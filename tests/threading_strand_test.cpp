@@ -1,5 +1,5 @@
 // tests/threading_strand_test.cpp
-#include "bidi/threading.hpp"
+import webdriverclient.bidi.threading;
 #include <atomic>
 #include <chrono>
 #include <gtest/gtest.h>

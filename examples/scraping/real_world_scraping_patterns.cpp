@@ -1,9 +1,9 @@
-#include "asyncx.hpp"
-#include "bidi/automation_session.hpp"
-#include "bidi/automation_session_builder.hpp"
-#include "bidi/logging.hpp"
+import webdriverclient.asyncx;
+import webdriverclient.bidi.automation_session;
+import webdriverclient.bidi.automation_session_builder;
+import webdriverclient.logging;
 
-#include <boost/asio/awaitable.hpp>
+import webdriverclient.deps.boost;
 #include <chrono>
 #include <format>
 #include <iostream>

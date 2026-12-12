@@ -6,16 +6,13 @@
 // - How handlers can run on different threads over time
 // - Thread-safe command execution
 
-#include "asyncx.hpp"
-#include "bidi/client.hpp"
-#include "bidi/connection_builder.hpp"
-#include "bidi/logging.hpp"
+import webdriverclient.asyncx;
+import webdriverclient.bidi.client;
+import webdriverclient.bidi.connection_builder;
+import webdriverclient.logging;
 #include "io_context_threads.hpp"
 #include <algorithm>
-#include <boost/asio.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/use_awaitable.hpp>
-#include <boost/json/serialize.hpp>
+import webdriverclient.deps.boost;
 #include <cstddef>
 #include <format>
 #include <memory>
@@ -71,7 +68,7 @@ auto execute_concurrent_commands(
 
 auto run_multithreaded_demo(asio::io_context &io_context,
                             std::string websocket_url) -> asio::awaitable<int> {
-    auto executor = co_await asio::this_coro::executor;
+    auto executor = co_await asio::this_coro::executor_t{};
 
     log_thread("Connecting BiDi client");
     auto client = co_await bidi::Client::connect(io_context, websocket_url);
@@ -84,7 +81,8 @@ auto run_multithreaded_demo(asio::io_context &io_context,
 
     co_await client->close_context(context);
     client->disconnect();
-    co_await asio::post(asio::bind_executor(executor, asio::use_awaitable));
+    co_await asio::post(
+        asio::bind_executor(executor, asio::use_awaitable_t<>{}));
     co_return 0;
 }
 
@@ -98,7 +96,7 @@ auto run_example() -> int {
     asio::io_context io_context;
     auto result = asio::co_spawn(
         io_context, run_multithreaded_demo(io_context, websocket_url),
-        asio::use_future);
+        asio::use_future_t<>{});
 
     const unsigned int thread_count =
         std::clamp(std::thread::hardware_concurrency(), 1U, 4U);

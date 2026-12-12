@@ -6,16 +6,12 @@
 // - Proper coordination between thread pools
 // - Offloading JSON parsing and transformations
 
-#include "bidi/client.hpp"
-#include "bidi/connection_builder.hpp"
-#include "bidi/logging.hpp"
+import webdriverclient.bidi.client;
+import webdriverclient.bidi.connection_builder;
+import webdriverclient.logging;
 #include "io_context_threads.hpp"
 #include <algorithm>
-#include <boost/asio.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/thread_pool.hpp>
-#include <boost/asio/use_awaitable.hpp>
-#include <boost/json.hpp>
+import webdriverclient.deps.boost;
 #include <cstdint>
 #include <format>
 #include <memory>
@@ -88,7 +84,7 @@ auto process_with_cpu_offload(
             auto cpu_result = process_heavy_data(result);
             co_return cpu_result;
         },
-        asio::use_awaitable);
+        asio::use_awaitable_t<>{});
 
     bidi::logging::log_info(
         std::format("I/O thread {}: CPU work completed, result: {}",
@@ -109,7 +105,7 @@ auto run_cpu_pool_demo(asio::io_context &io_context, std::string websocket_url,
 
     co_await client->close_context(context);
     client->disconnect();
-    co_await asio::post(asio::use_awaitable);
+    co_await asio::post(asio::use_awaitable_t<>{});
     co_return 0;
 }
 
@@ -126,7 +122,7 @@ auto run_example() -> int {
     auto cpu_pool = std::make_shared<asio::thread_pool>(cpu_thread_count);
     auto result = asio::co_spawn(
         io_context, run_cpu_pool_demo(io_context, websocket_url, cpu_pool),
-        asio::use_future);
+        asio::use_future_t<>{});
     const bidi::examples::IoContextThreads io_threads(io_context, 2U);
 
     const int exit_code = result.get();

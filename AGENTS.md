@@ -1,5 +1,7 @@
 # WebDriverClient — Repository Guidelines
 
+Organize C++ code into cohesive, responsibility-based named modules. Module interfaces should contain both declarations and implementations by default. Do not mechanically reproduce the traditional header/source separation using .cppm and .impl.cppm pairs. Separate implementation units only when justified by measurable compilation benefits, platform-specific implementations, or architectural requirements.
+
 ## Project purpose and scope
 
 WebDriverClient is an open-source C++20/23 library for

@@ -1,5 +1,5 @@
-#include "bidi/core.hpp"
-#include "bidi_methods.hpp"
+import webdriverclient.bidi.core;
+import webdriverclient.bidi.ids;
 
 #include <gtest/gtest.h>
 

@@ -1,6 +1,6 @@
-#include "bidi/automation_session.hpp"
-#include "bidi/client.hpp"
-#include "bidi/network_intercept_handler.hpp"
+import webdriverclient.bidi.automation_session;
+import webdriverclient.bidi.client;
+import webdriverclient.bidi.network_intercept_handler;
 
 #include <gtest/gtest.h>
 #include <map>
@@ -187,7 +187,7 @@ TEST(NetworkInterceptHandlerUnit,
         EXPECT_EQ(fixture.commands[2].method, "network.continueWithAuth");
         EXPECT_EQ(fixture.commands[2].params.at("action"),
                   fail ? "cancel" : "default");
-        auto cleanup = handler->cleanup()(boost::asio::use_future);
+        auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
         fixture.run();
         EXPECT_NO_THROW(cleanup.get());
     }
@@ -232,7 +232,7 @@ TEST(NetworkInterceptHandlerUnit, SessionAuthDefaultsYieldToCustomPolicy) {
         EXPECT_EQ(params.at("credentials").at("username"),
                   policy == NetworkInterceptPolicy::Custom ? "custom-user"
                                                            : "default-user");
-        auto cleanup = handler->cleanup()(boost::asio::use_future);
+        auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
         fixture.run();
         EXPECT_NO_THROW(cleanup.get());
     }
@@ -263,7 +263,7 @@ TEST(NetworkInterceptHandlerUnit,
     ASSERT_EQ(fixture.commands.size(), 3U);
     EXPECT_EQ(fixture.commands.back().method, "network.continueRequest");
     EXPECT_EQ(fixture.commands.back().params.at("request"), "early");
-    auto cleanup = handler->cleanup()(boost::asio::use_future);
+    auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
     fixture.run();
     EXPECT_NO_THROW(cleanup.get());
 }
@@ -290,7 +290,7 @@ TEST(NetworkInterceptHandlerUnit, BufferedRequestKeepsItsOriginalDeadline) {
     ASSERT_EQ(fixture.commands.size(), 3U);
     EXPECT_EQ(fixture.commands.back().method, "network.failRequest");
     EXPECT_EQ(fixture.commands.back().params.at("request"), "expired");
-    auto cleanup = handler->cleanup()(boost::asio::use_future);
+    auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
     fixture.run();
     EXPECT_THROW(cleanup.get(), boost::system::system_error);
 }
@@ -320,7 +320,7 @@ TEST(NetworkInterceptHandlerUnit, DispatchDelayCountsAgainstRequestDeadline) {
     ASSERT_EQ(fixture.commands.size(), 1U);
     EXPECT_EQ(fixture.commands.front().method, "network.failRequest");
     auto cleanup = boost::asio::co_spawn(fixture.ioc, handler->cleanup()(),
-                                         boost::asio::use_future);
+                                         boost::asio::use_future_t<>{});
     fixture.run();
     try {
         cleanup.get();
@@ -357,7 +357,7 @@ TEST(NetworkInterceptHandlerUnit, ResolutionCommandKeepsTheEventDeadline) {
     ASSERT_EQ(fixture.commands.size(), 1U);
     EXPECT_EQ(fixture.commands.front().method, "network.failRequest");
     auto cleanup = boost::asio::co_spawn(fixture.ioc, handler->cleanup()(),
-                                         boost::asio::use_future);
+                                         boost::asio::use_future_t<>{});
     fixture.run();
     try {
         cleanup.get();
@@ -386,7 +386,7 @@ TEST(NetworkInterceptHandlerUnit,
 
     fixture.complete_resolution(true, {}, "", "");
     auto cleanup = boost::asio::co_spawn(fixture.ioc, handler->cleanup()(),
-                                         boost::asio::use_future);
+                                         boost::asio::use_future_t<>{});
     fixture.run();
     try {
         cleanup.get();
@@ -416,7 +416,7 @@ TEST(NetworkInterceptHandlerUnit, CreateAndCleanupStartOnConsumption) {
     EXPECT_TRUE(fixture.commands.empty());
     EXPECT_TRUE(handler->is_active());
 
-    auto removed = cleanup(boost::asio::use_future);
+    auto removed = cleanup(boost::asio::use_future_t<>{});
     fixture.run();
     EXPECT_NO_THROW(removed.get());
     EXPECT_FALSE(handler->is_active());
@@ -493,7 +493,7 @@ TEST(NetworkInterceptHandlerUnit, ReleasesOwnedRequestsWithMalformedEvents) {
             << "Expected the authentication challenge to be cancelled";
     }
 
-    auto cleanup = handler->cleanup()(boost::asio::use_future);
+    auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
     fixture.run();
     EXPECT_THROW(cleanup.get(), std::exception);
     EXPECT_FALSE(handler->is_active());
@@ -582,7 +582,7 @@ TEST(NetworkInterceptHandlerUnit,
     EXPECT_EQ(headers,
               (std::vector<Header>{{"X-Policy", StringBytes{marker}}}));
 
-    auto cleanup = handler->cleanup()(boost::asio::use_future);
+    auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
     fixture.run();
     EXPECT_NO_THROW(cleanup.get());
 }
@@ -661,7 +661,7 @@ TEST(NetworkInterceptHandlerUnit, ThrowingPoliciesReleaseRequestsInEachPhase) {
     EXPECT_EQ(fixture.commands[2].params.at("action"), "cancel");
 
     auto cleanup = boost::asio::co_spawn(fixture.ioc, handler->cleanup()(),
-                                         boost::asio::use_future);
+                                         boost::asio::use_future_t<>{});
     fixture.run();
     try {
         cleanup.get();
@@ -715,7 +715,7 @@ TEST(NetworkInterceptHandlerUnit, CleanupWaitsForBlockedRequestRelease) {
     fixture.hold_release = true;
     handler->handle_before_request({fixture.matching_request(), {}});
     auto operation = handler->cleanup();
-    auto cleanup = operation(boost::asio::use_future);
+    auto cleanup = operation(boost::asio::use_future_t<>{});
     handler.reset();
     fixture.ioc.restart();
     fixture.ioc.poll();
@@ -751,7 +751,7 @@ TEST(NetworkInterceptHandlerUnit, CleanupReleasesRequestsArrivingDuringDrain) {
     fixture.hold_release = true;
     fixture.hold_removal = true;
     handler->handle_before_request({fixture.matching_request(), {}});
-    auto cleanup = handler->cleanup()(boost::asio::use_future);
+    auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
     fixture.ioc.restart();
     fixture.ioc.poll();
     ASSERT_TRUE(fixture.complete_releases.contains("request"));
@@ -786,7 +786,7 @@ TEST(NetworkInterceptHandlerUnit, CleanupAcceptsResourcesAlreadyGone) {
     fixture.hold_release = true;
     fixture.intercept_already_removed = true;
     handler->handle_before_request({fixture.matching_request(), {}});
-    auto cleanup = handler->cleanup()(boost::asio::use_future);
+    auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
     fixture.ioc.restart();
     fixture.ioc.poll();
     ASSERT_TRUE(fixture.complete_releases.contains("request"));
@@ -796,7 +796,7 @@ TEST(NetworkInterceptHandlerUnit, CleanupAcceptsResourcesAlreadyGone) {
     EXPECT_NO_THROW(cleanup.get());
     EXPECT_FALSE(handler->is_active());
 
-    auto again = handler->cleanup()(boost::asio::use_future);
+    auto again = handler->cleanup()(boost::asio::use_future_t<>{});
     fixture.run();
     EXPECT_NO_THROW(again.get());
     EXPECT_EQ(std::ranges::count(fixture.commands, "network.removeIntercept",
@@ -853,7 +853,7 @@ TEST(NetworkInterceptHandlerUnit,
               (std::vector<Header>{{"X-Keep", StringBytes{"keep"}},
                                    {"x-replace", StringBytes{"replacement"}}}));
 
-    auto cleanup = handler->cleanup()(boost::asio::use_future);
+    auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
     handler.reset();
     fixture.run();
     EXPECT_NO_THROW(cleanup.get());
@@ -885,7 +885,8 @@ TEST(NetworkInterceptHandlerUnit,
     handler->handle_before_request({fixture.matching_request(), {}});
     handler->handle_auth_required({fixture.matching_request(), {}});
     auto invalid = fixture.client->continue_with_auth(
-        "request", AuthAction::ProvideCredentials)(boost::asio::use_future);
+        "request",
+        AuthAction::ProvideCredentials)(boost::asio::use_future_t<>{});
     fixture.run();
 
     ASSERT_EQ(fixture.commands.size(), 2U);
@@ -895,7 +896,7 @@ TEST(NetworkInterceptHandlerUnit,
     EXPECT_EQ(fixture.commands[1].params.at("action"), "cancel");
     EXPECT_THROW(invalid.get(), std::invalid_argument);
 
-    auto cleanup = handler->cleanup()(boost::asio::use_future);
+    auto cleanup = handler->cleanup()(boost::asio::use_future_t<>{});
     fixture.run();
     EXPECT_NO_THROW(cleanup.get());
 }
@@ -923,7 +924,7 @@ TEST(NetworkInterceptHandlerUnit, IgnoredRequestHasFallbackAndReportsDeadline) {
     EXPECT_EQ(fixture.commands.front().method, "network.failRequest");
 
     auto cleanup = boost::asio::co_spawn(fixture.ioc, handler->cleanup()(),
-                                         boost::asio::use_future);
+                                         boost::asio::use_future_t<>{});
     fixture.run();
     EXPECT_THROW(cleanup.get(), boost::system::system_error);
     EXPECT_FALSE(handler->is_active());
@@ -936,7 +937,7 @@ TEST(NetworkInterceptHandlerUnit,
     auto operation = NetworkInterceptHandler::create(
         fixture.client, NetworkInterceptConfig::continue_all());
     auto result = boost::asio::co_spawn(fixture.ioc, operation(),
-                                        boost::asio::use_future);
+                                        boost::asio::use_future_t<>{});
     fixture.run();
 
     try {
@@ -957,7 +958,7 @@ TEST(NetworkInterceptHandlerUnit, FailedInstallationReleasesSubscription) {
     auto operation = NetworkInterceptHandler::create(
         fixture.client, NetworkInterceptConfig::continue_all());
     auto result = boost::asio::co_spawn(fixture.ioc, operation(),
-                                        boost::asio::use_future);
+                                        boost::asio::use_future_t<>{});
     fixture.run();
 
     try {

@@ -1,5 +1,5 @@
 // tests/subscription_move_test.cpp — Validates fix for move bug
-#include "bidi/core.hpp"
+import webdriverclient.bidi.core;
 #include <gtest/gtest.h>
 #include <memory>
 

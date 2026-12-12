@@ -1,7 +1,7 @@
 // tests/bidi_types_browsing_context_test.cpp - Unit tests for browsing
 // context types
-#include "bidi/types/browsing_context.hpp"
-#include <boost/json.hpp>
+import webdriverclient.bidi.types.browsing_context;
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 #include <variant>
 

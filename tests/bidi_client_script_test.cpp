@@ -1,16 +1,13 @@
 // tests/bidi_client_script_test.cpp - Integration tests (refactor) for
 // script evaluation with dedicated io_context thread (no run()/restart loop)
 
-#include "WebDriverClient.hpp"
-#include "bidi/client.hpp"
-#include "bidi/commands.hpp"
-#include "bidi/script/function_wrapper.hpp"
-#include "bidi/script_eval.hpp"
+import webdriverclient.classic;
+import webdriverclient.bidi.client;
+import webdriverclient.bidi.commands;
+import webdriverclient.bidi.script.function_wrapper;
+import webdriverclient.bidi.script.eval;
 
-#include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/experimental/awaitable_operators.hpp>
-#include <boost/asio/use_future.hpp>
+import webdriverclient.deps.boost;
 #include <chrono>
 #include <gtest/gtest.h>
 #include <optional>
@@ -67,7 +64,7 @@ class BiDiClientScriptTest : public ::testing::Test {
                 }
                 co_return;
             },
-            boost::asio::use_future);
+            boost::asio::use_future_t<>{});
 
         if (fut.wait_for(15s) != std::future_status::ready) {
             FAIL() << "Timeout during BiDi client setup";

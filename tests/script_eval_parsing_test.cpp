@@ -1,7 +1,7 @@
 // tests/script_eval_parsing_test.cpp - Testes de parsing de exceptions de
 // script
-#include "bidi/script_eval.hpp"
-#include <boost/json.hpp>
+import webdriverclient.bidi.script.eval;
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 
 using namespace bidi::script;

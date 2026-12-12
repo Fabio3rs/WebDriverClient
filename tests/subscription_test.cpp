@@ -1,9 +1,6 @@
-#include "SubscriptionManager.hpp"
-
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/post.hpp>
-
 #include <gtest/gtest.h>
+
+import webdriverclient.bidi.subscriptions;
 
 using namespace bidi::ws;
 

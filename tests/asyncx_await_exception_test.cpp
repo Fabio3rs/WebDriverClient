@@ -1,5 +1,6 @@
-#include "asyncx.hpp"
 #include <gtest/gtest.h>
+
+import webdriverclient.asyncx;
 
 using namespace asyncx;
 
@@ -37,7 +38,8 @@ TEST(AsyncxAwait, VoidConversionOwnsLazyTaskAndPreservesException) {
             result.fail(std::make_exception_ptr(TestException()));
         });
     EXPECT_EQ(starts, 0);
-    auto completed = net::co_spawn(io, std::move(operation), net::use_future);
+    auto completed =
+        net::co_spawn(io, std::move(operation), net::use_future_t<>{});
     io.run();
     EXPECT_EQ(starts, 1);
     EXPECT_THROW(completed.get(), TestException);
@@ -49,7 +51,7 @@ TEST(AsyncxAwait, ResultAdaptersMoveValuesAndPreserveErrorCodes) {
     auto value = Async<Result>::make(io.get_executor());
     auto error = Async<Result>::make(io.get_executor());
     auto failure = Async<Result>::make(io.get_executor());
-#if defined(BOOST_OUTCOME_V2_NAMESPACE)
+#if __has_include(<boost/outcome.hpp>)
     auto outcome_value = Async<Result>::make(io.get_executor());
 #endif
     auto completed = net::co_spawn(
@@ -70,7 +72,7 @@ TEST(AsyncxAwait, ResultAdaptersMoveValuesAndPreserveErrorCodes) {
             if (!aborted) {
                 EXPECT_EQ(aborted.error(), net::error::operation_aborted);
             }
-#if defined(BOOST_OUTCOME_V2_NAMESPACE)
+#if __has_include(<boost/outcome.hpp>)
             auto received_outcome = co_await as_result(outcome_value);
             EXPECT_TRUE(received_outcome && received_outcome.value());
             if (received_outcome && received_outcome.value()) {
@@ -83,12 +85,12 @@ TEST(AsyncxAwait, ResultAdaptersMoveValuesAndPreserveErrorCodes) {
             }
 #endif
         },
-        net::use_future);
+        net::use_future_t<>{});
     const auto delete_value = [](int *n) { delete n; };
     value.fulfill(Result(new int(42), delete_value));
     error.fail(net::error::make_error_code(net::error::timed_out));
     failure.fail(std::make_exception_ptr(TestException()));
-#if defined(BOOST_OUTCOME_V2_NAMESPACE)
+#if __has_include(<boost/outcome.hpp>)
     outcome_value.fulfill(Result(new int(43), delete_value));
 #endif
     io.run();
@@ -311,10 +313,10 @@ TEST(AsyncxAwait, ExplicitAwaitableTokenPreservesDomainExceptions) {
     auto void_task = Async<void>::make(io.get_executor());
     value_task.fail(std::make_exception_ptr(TestException()));
     void_task.fail(std::make_exception_ptr(TestException()));
-    auto value =
-        net::co_spawn(io, value_task(net::use_awaitable), net::use_future);
-    auto nothing =
-        net::co_spawn(io, void_task(net::use_awaitable), net::use_future);
+    auto value = net::co_spawn(io, value_task(net::use_awaitable_t<>{}),
+                               net::use_future_t<>{});
+    auto nothing = net::co_spawn(io, void_task(net::use_awaitable_t<>{}),
+                                 net::use_future_t<>{});
     io.run();
     EXPECT_THROW(value.get(), TestException);
     EXPECT_THROW(nothing.get(), TestException);
@@ -325,7 +327,7 @@ TEST(AsyncxAwait, FutureTokenPreservesDomainExceptions) {
     auto value_task = Async<int>::make(io.get_executor());
     auto void_task = Async<void>::make(io.get_executor());
     auto value = value_task.as_boost_future();
-    auto nothing = void_task(net::use_future);
+    auto nothing = void_task(net::use_future_t<>{});
     value_task.fail(std::make_exception_ptr(TestException()));
     void_task.fail(std::make_exception_ptr(TestException()));
     io.run();
@@ -341,14 +343,14 @@ TEST(AsyncxAwait, ExplicitTokensSupportResultsWithoutDefaultConstructor) {
 
     net::io_context io;
     auto task = Async<Result>::make(io.get_executor());
-    auto from_future = task(net::use_future);
+    auto from_future = task(net::use_future_t<>{});
     auto from_awaitable = net::co_spawn(
         io,
         [task]() -> net::awaitable<int> {
-            auto result = co_await task(net::use_awaitable);
+            auto result = co_await task(net::use_awaitable_t<>{});
             co_return result.value;
         },
-        net::use_future);
+        net::use_future_t<>{});
     task.fulfill(Result(42));
     io.run();
     EXPECT_EQ(from_future.get().value, 42);
@@ -358,9 +360,9 @@ TEST(AsyncxAwait, ExplicitTokensSupportResultsWithoutDefaultConstructor) {
 TEST(AsyncxAwait, ExplicitTokensRetainTransportErrorCodes) {
     net::io_context io;
     auto task = Async<int>::make(io.get_executor());
-    auto from_future = task(net::use_future);
-    auto from_awaitable =
-        net::co_spawn(io, task(net::use_awaitable), net::use_future);
+    auto from_future = task(net::use_future_t<>{});
+    auto from_awaitable = net::co_spawn(io, task(net::use_awaitable_t<>{}),
+                                        net::use_future_t<>{});
     task.fail(EC{net::error::timed_out});
     io.run();
 

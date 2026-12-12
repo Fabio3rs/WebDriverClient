@@ -1,7 +1,8 @@
-#include "bidi/core.hpp"
+import webdriverclient.bidi.core;
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 
 namespace bidi::core {

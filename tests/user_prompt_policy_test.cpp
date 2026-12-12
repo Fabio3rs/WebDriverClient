@@ -1,5 +1,5 @@
-#include "bidi/user_prompt_handler.hpp"
-#include <boost/json.hpp>
+import webdriverclient.bidi.user_prompt_handler;
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 
 using namespace bidi;

@@ -1,8 +1,9 @@
 // tests/test_poolvec.cpp
-#include "utils/PoolVec.hpp"
 #include <gtest/gtest.h>
 #include <thread>
 #include <vector>
+
+import webdriverclient.pool_vec;
 
 using namespace utils;
 

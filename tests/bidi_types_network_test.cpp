@@ -1,6 +1,6 @@
 // tests/bidi_types_network_test.cpp - Unit tests for network types
-#include "bidi/types/network.hpp"
-#include <boost/json.hpp>
+import webdriverclient.bidi.types.network;
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 #include <variant>
 

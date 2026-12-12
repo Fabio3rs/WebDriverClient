@@ -1,6 +1,6 @@
 // tests/bidi_types_core_test.cpp - Unit tests for core types
-#include "bidi/types/core.hpp"
-#include <boost/json.hpp>
+import webdriverclient.bidi.types.core;
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 
 using namespace bidi::types::core;

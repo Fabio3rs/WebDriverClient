@@ -1,5 +1,5 @@
-#include "bidi/connection_builder.hpp"
-#include "bidi/core.hpp"
+import webdriverclient.bidi.connection_builder;
+import webdriverclient.bidi.core;
 #include "test_http_server.hpp"
 
 #include <gtest/gtest.h>
@@ -12,11 +12,11 @@ using net::ip::tcp;
 auto reject_upgrade(tcp::acceptor &acceptor,
                     std::string target = "/session/test")
     -> net::awaitable<void> {
-    auto socket = co_await acceptor.async_accept(net::use_awaitable);
+    auto socket = co_await acceptor.async_accept(net::use_awaitable_t<>{});
     beast::flat_buffer buffer;
     beast::http::request<beast::http::empty_body> upgrade;
     co_await beast::http::async_read(socket, buffer, upgrade,
-                                     net::use_awaitable);
+                                     net::use_awaitable_t<>{});
     const auto endpoint = acceptor.local_endpoint();
     auto host = endpoint.address().to_string();
     if (endpoint.address().is_v6()) {
@@ -29,7 +29,8 @@ auto reject_upgrade(tcp::acceptor &acceptor,
     beast::http::response<beast::http::empty_body> response(
         beast::http::status::bad_request, upgrade.version());
     response.prepare_payload();
-    co_await beast::http::async_write(socket, response, net::use_awaitable);
+    co_await beast::http::async_write(socket, response,
+                                      net::use_awaitable_t<>{});
 }
 
 TEST(WebSocketClientTest, ReportsUpgradeFailureOnce) {
@@ -72,7 +73,7 @@ TEST(WebSocketClientTest, QueryWithoutPathUsesRootRequestTarget) {
                            tcp::endpoint(net::ip::address_v4::loopback(), 0));
     auto observed =
         net::co_spawn(io, reject_upgrade(acceptor, "/?session=a%2Fb&value=%23"),
-                      net::use_future);
+                      net::use_future_t<>{});
     WebSocketClient client(io);
     std::optional<boost::system::error_code> result;
     client.async_connect(
@@ -91,8 +92,9 @@ TEST(WebSocketClientTest, Ipv6PreservesHostBracketsAndEncodedTarget) {
     net::io_context io;
     tcp::acceptor acceptor(io,
                            tcp::endpoint(net::ip::address_v6::loopback(), 0));
-    auto observed = net::co_spawn(
-        io, reject_upgrade(acceptor, "/session%2Fid?key=%3f"), net::use_future);
+    auto observed =
+        net::co_spawn(io, reject_upgrade(acceptor, "/session%2Fid?key=%3f"),
+                      net::use_future_t<>{});
     WebSocketClient client(io);
     std::optional<boost::system::error_code> result;
     client.async_connect(
@@ -113,7 +115,7 @@ TEST(WebSocketClientTest, InvalidEndpointDoesNotConsumeTheConnection) {
     tcp::acceptor acceptor(io,
                            tcp::endpoint(net::ip::address_v4::loopback(), 0));
     auto observed =
-        net::co_spawn(io, reject_upgrade(acceptor), net::use_future);
+        net::co_spawn(io, reject_upgrade(acceptor), net::use_future_t<>{});
     WebSocketClient client(io);
     int invalid = 0;
     int upgrades = 0;
@@ -158,7 +160,8 @@ TEST(WebSocketClientTest, FailedUpgradeRollsBackOwnedHttpSession) {
     net::io_context io;
     tcp::acceptor acceptor(io,
                            tcp::endpoint(net::ip::address_v4::loopback(), 0));
-    auto refused = net::co_spawn(io, reject_upgrade(acceptor), net::use_future);
+    auto refused =
+        net::co_spawn(io, reject_upgrade(acceptor), net::use_future_t<>{});
 
     std::atomic<int> deletions{0};
     testing::TestHttpServer http;
@@ -183,7 +186,7 @@ TEST(WebSocketClientTest, FailedUpgradeRollsBackOwnedHttpSession) {
     http.start();
 
     auto operation = connect_to(http.base_url()).connect(io);
-    auto result = net::co_spawn(io, operation(), net::use_future);
+    auto result = net::co_spawn(io, operation(), net::use_future_t<>{});
     io.run_for(5s);
 
     ASSERT_EQ(refused.wait_for(0s), std::future_status::ready);

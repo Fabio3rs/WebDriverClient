@@ -1,4 +1,4 @@
-#include "bidi/client.hpp"
+import webdriverclient.bidi.client;
 #include <gtest/gtest.h>
 
 using namespace bidi;

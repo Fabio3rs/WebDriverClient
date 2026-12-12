@@ -1,11 +1,11 @@
 #include "test_http_server.hpp"
 #include <atomic>
-#include <bidi/client.hpp>
-#include <bidi/commands.hpp>
-#include <bidi/guards.hpp>
-#include <bidi/network_intercept_handler.hpp>
-#include <bidi/types/network.hpp>
-#include <boost/asio.hpp>
+import webdriverclient.bidi.client;
+import webdriverclient.bidi.commands;
+import webdriverclient.bidi.guards;
+import webdriverclient.bidi.network_intercept_handler;
+import webdriverclient.bidi.types.network;
+import webdriverclient.deps.boost;
 #include <chrono>
 #include <gtest/gtest.h>
 
@@ -75,7 +75,7 @@ TEST_F(NetworkInterceptBiDiTest, InterceptSimpleRequest) {
         // Aguarda evento
         for (int i = 0; i < 20 && !intercepted.load(); ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (!intercepted.load()) {
             throw std::runtime_error("Intercept não ocorreu");
@@ -83,7 +83,7 @@ TEST_F(NetworkInterceptBiDiTest, InterceptSimpleRequest) {
         finished.store(true);
         co_return;
     };
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get(); // Aguarda e propaga exceções da corrotina
     ASSERT_TRUE(finished.load());
@@ -135,7 +135,7 @@ TEST_F(NetworkInterceptBiDiTest, FailRequestFlow) {
         // Aguarda falha ser processada
         for (int i = 0; i < 20 && !failed.load(); ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (!failed.load()) {
             throw std::runtime_error("Intercept fail não ocorreu");
@@ -143,7 +143,7 @@ TEST_F(NetworkInterceptBiDiTest, FailRequestFlow) {
         finished.store(true);
         co_return;
     };
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());
@@ -192,7 +192,7 @@ TEST_F(NetworkInterceptBiDiTest, ProvideCustomResponse) {
         // Aguarda response ser interceptada
         for (int i = 0; i < 20 && !response_intercepted.load(); ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (!response_intercepted.load()) {
             throw std::runtime_error("Response intercept não ocorreu");
@@ -200,7 +200,7 @@ TEST_F(NetworkInterceptBiDiTest, ProvideCustomResponse) {
         finished.store(true);
         co_return;
     };
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());
@@ -258,7 +258,7 @@ TEST_F(NetworkInterceptBiDiTest, MultipleIntercepts) {
         // Aguarda ambas as fases ou pelo menos a primeira
         for (int i = 0; i < 20 && phases_intercepted.load() < 1; ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (phases_intercepted.load() < 1) {
             throw std::runtime_error("Nenhuma fase foi interceptada");
@@ -266,7 +266,7 @@ TEST_F(NetworkInterceptBiDiTest, MultipleIntercepts) {
         finished.store(true);
         co_return;
     };
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());
@@ -317,7 +317,7 @@ TEST_F(NetworkInterceptBiDiTest, UrlPatternFilter) {
 
         for (int i = 0; i < 20 && !matched_url_intercepted.load(); ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (!matched_url_intercepted.load()) {
             throw std::runtime_error("Matching URL não foi interceptado");
@@ -325,7 +325,7 @@ TEST_F(NetworkInterceptBiDiTest, UrlPatternFilter) {
         finished.store(true);
         co_return;
     };
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());
@@ -374,7 +374,7 @@ TEST_F(NetworkInterceptBiDiTest, RemoveIntercept) {
 
         for (int i = 0; i < 20 && !intercepted.load(); ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (!intercepted.load()) {
             throw std::runtime_error("First intercept não ocorreu");
@@ -390,13 +390,13 @@ TEST_F(NetworkInterceptBiDiTest, RemoveIntercept) {
         handler.reset();
 
         co_await asio::steady_timer(io_context, 100ms)
-            .async_wait(asio::use_awaitable);
+            .async_wait(asio::use_awaitable_t<>{});
 
         co_await client_guard.client()->navigate(context_id, testUrl());
 
         for (int i = 0; i < 20 && !intercepted.load(); ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (intercepted.load()) {
             throw std::runtime_error(
@@ -415,7 +415,7 @@ TEST_F(NetworkInterceptBiDiTest, RemoveIntercept) {
         finished.store(true);
         co_return;
     };
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());
@@ -467,7 +467,7 @@ TEST_F(NetworkInterceptBiDiTest, ContinueResponseModifications) {
         // Aguarda resposta ser continuada
         for (int i = 0; i < 20 && !response_continued.load(); ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (!response_continued.load()) {
             throw std::runtime_error("Response continue não ocorreu");
@@ -475,7 +475,7 @@ TEST_F(NetworkInterceptBiDiTest, ContinueResponseModifications) {
         finished.store(true);
         co_return;
     };
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());
@@ -525,7 +525,7 @@ TEST_F(NetworkInterceptBiDiTest, AuthChallengeFlow) {
         finished.store(true);
         co_return;
     };
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());
@@ -578,7 +578,7 @@ TEST_F(NetworkInterceptBiDiTest, ConcurrentInterceptorsStress) {
         int expected = num_navigations;
         for (int i = 0; i < 50 && total_intercepts.load() < expected; ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (total_intercepts.load() < expected) {
             throw std::runtime_error("Não todos os intercepts ocorreram");
@@ -586,7 +586,7 @@ TEST_F(NetworkInterceptBiDiTest, ConcurrentInterceptorsStress) {
         finished.store(true);
         co_return;
     };
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.22)
+cmake_minimum_required(VERSION 4.5)
 project(webdriverclientcpp
     VERSION 1.0.0
     DESCRIPTION "WebDriver Client Library for C++"
@@ -9,10 +9,9 @@ project(webdriverclientcpp
 # =============================================================================
 option(WEBDRIVER_USE_CONAN "Use Conan package manager for dependencies" OFF)
 option(WEBDRIVER_USE_BOOST "Enable Boost support for BiDi protocol" ON)
-option(WEBDRIVER_USE_POCO "Use Poco libraries (alternative to system packages)" ON)
 option(WEBDRIVER_BUILD_SHARED "Build shared library instead of static" OFF)
 option(WEBDRIVER_HEADER_ONLY "Build as header-only library" OFF)
-option(WEBDRIVER_USE_NLOHMANN_JSON "Enable optional nlohmann_json integration (alternative JSON backend)" OFF)
+option(WEBDRIVER_USE_NLOHMANN_JSON "Find nlohmann_json through its CMake package" OFF)
 
 # =============================================================================
 # Development Options (only when building standalone, not as subproject)
@@ -63,6 +62,7 @@ endif()
 set(WEBDRIVER_REQUIRED_LIBS)
 set(WEBDRIVER_OPTIONAL_LIBS)
 set(WEBDRIVER_BOOST_COMPONENTS system thread json url)
+
 
 # Conan setup (optional)
 if(WEBDRIVER_USE_CONAN)
@@ -126,29 +126,15 @@ if(NOT WEBDRIVER_USE_CONAN)
         endif()
     endif()
 
-    # Optional: Poco libraries
-    if(WEBDRIVER_USE_POCO)
-        find_package(Poco COMPONENTS Foundation JSON Net NetSSL Crypto QUIET)
-        if(Poco_FOUND)
-            list(APPEND WEBDRIVER_OPTIONAL_LIBS
-                Poco::Foundation Poco::JSON Poco::Net Poco::NetSSL Poco::Crypto)
-            set(WEBDRIVER_POCO_AVAILABLE ON)
-            message(STATUS "Poco found - enhanced networking support enabled")
-        else()
-            message(STATUS "Poco not found - using alternative JSON implementation")
-            set(WEBDRIVER_USE_POCO OFF)
-        endif()
-    endif()
-
-    # Optional: nlohmann_json (header-only) as alternative/auxiliary JSON backend
+    # Classic can also use nlohmann/json.hpp from the standard include paths.
     if(WEBDRIVER_USE_NLOHMANN_JSON)
         find_package(nlohmann_json QUIET)
         if(nlohmann_json_FOUND)
             list(APPEND WEBDRIVER_OPTIONAL_LIBS nlohmann_json::nlohmann_json)
             set(WEBDRIVER_NLOHMANN_AVAILABLE ON)
-            message(STATUS "nlohmann_json found - alternative JSON backend enabled")
+            message(STATUS "nlohmann_json CMake package found")
         else()
-            message(STATUS "nlohmann_json not found - disabling optional JSON backend")
+            message(STATUS "nlohmann_json CMake package not found - using the compiler include paths")
             set(WEBDRIVER_USE_NLOHMANN_JSON OFF)
         endif()
     endif()
@@ -267,10 +253,6 @@ function(configure_feature_macros target_name)
         target_compile_definitions(${target_name} PUBLIC WEBDRIVER_HAS_BOOST=1)
     endif()
 
-    if(WEBDRIVER_POCO_AVAILABLE)
-        target_compile_definitions(${target_name} PUBLIC WEBDRIVER_HAS_POCO=1)
-    endif()
-
     if(WEBDRIVER_CONAN_AVAILABLE)
         target_compile_definitions(${target_name} PUBLIC WEBDRIVER_HAS_CONAN=1)
     endif()
@@ -288,13 +270,6 @@ endfunction()
 file(GLOB_RECURSE WEBDRIVER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 list(FILTER WEBDRIVER_SOURCES EXCLUDE REGEX "main\\.cpp$")
 
-# Ensure new BiDi threading and optimization files are included
-list(APPEND WEBDRIVER_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/bidi_threading.cpp"          # Core threading
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/bidi_session_threaded.cpp"   # BiDi session
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/bidi_memory_pool.cpp"        # JSON arena allocation
-)
-
 # Create library target
 if(WEBDRIVER_BUILD_SHARED)
     add_library(webdriverclientcpp SHARED ${WEBDRIVER_SOURCES})
@@ -306,15 +281,102 @@ else()
     add_library(webdriverclientcpp STATIC ${WEBDRIVER_SOURCES})
 endif()
 
-# Configure library
-target_include_directories(webdriverclientcpp
-    PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
+# Use the toolchain module when it ships a manifest. Otherwise provide the
+# bundled libstdc++ interface through CMake's standard-library module support.
+if(CMAKE_CXX_COMPILER_IMPORT_STD_ERROR_MESSAGE MATCHES "libstdc\\+\\+\\.modules\\.json"
+   AND NOT CMAKE_CXX_STDLIB_MODULES_JSON)
+    set(WEBDRIVER_BUNDLED_STD ON)
+    set(CMAKE_CXX_STDLIB_MODULES_JSON
+        "${CMAKE_CURRENT_BINARY_DIR}/std_modules/libstdc++.modules.json")
+    set(CMAKE_CXX_COMPILER_IMPORT_STD_ERROR_MESSAGE "")
+    set(WEBDRIVER_STD_ABI_OPTION "")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(WEBDRIVER_STD_ABI_OPTION ", \"-D_FILE_OFFSET_BITS=64\"")
+    endif()
+    configure_file(cmake/libstdc++.modules.json.in "${CMAKE_CXX_STDLIB_MODULES_JSON}" @ONLY)
+    configure_file(cmake/std.cppm "${CMAKE_CURRENT_BINARY_DIR}/std_modules/std.cppm" COPYONLY)
+
+    # CMake builds the manifest entry as a BMI only. Compile its initializer
+    # into the library so that importing translation units can link it.
+    add_library(webdriver_std_initializer OBJECT cmake/std.cppm)
+    set_target_properties(webdriver_std_initializer PROPERTIES
+        CXX_SCAN_FOR_MODULES OFF
+        POSITION_INDEPENDENT_CODE ON)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(webdriver_std_initializer PRIVATE
+            "SHELL:-x c++" -Wno-reserved-module-identifier)
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(webdriver_std_initializer PRIVATE _FILE_OFFSET_BITS=64)
+    endif()
+    target_link_libraries(webdriver_std_initializer PRIVATE ${WEBDRIVER_REQUIRED_LIBS})
+    target_sources(webdriverclientcpp PRIVATE $<TARGET_OBJECTS:webdriver_std_initializer>)
+endif()
+
+target_sources(webdriverclientcpp PUBLIC
+    FILE_SET webdriver_modules TYPE CXX_MODULES
+    BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/src/modules"
+    FILES
+        src/modules/webdriverclient.cppm
+        src/modules/webdriverclient.metrics.cppm
+        src/modules/webdriverclient.strings.cppm
+        src/modules/webdriverclient.pool_vec.cppm
+        src/modules/webdriverclient.bidi.subscriptions.cppm
+        src/modules/webdriverclient.asyncx.cppm
+        src/modules/webdriverclient.bidi.resilience.cppm
+        src/modules/webdriverclient.bidi.ids.cppm
+        src/modules/webdriverclient.bidi.message_types.cppm
+        src/modules/webdriverclient.bidi.core.cppm
+        src/modules/webdriverclient.bidi.automation_session.cppm
+        src/modules/webdriverclient.bidi.automation_session_builder.cppm
+        src/modules/webdriverclient.bidi.automation_session_config.cppm
+        src/modules/webdriverclient.bidi.client.cppm
+        src/modules/webdriverclient.bidi.connection_builder.cppm
+        src/modules/webdriverclient.bidi.guards.cppm
+        src/modules/webdriverclient.bidi.network_intercept_handler.cppm
+        src/modules/webdriverclient.bidi.session_guard.cppm
+        src/modules/webdriverclient.bidi.user_prompt_handler.cppm
+        src/modules/webdriverclient.bidi.io_context_runner.cppm
+        src/modules/webdriverclient.bidi.session_threaded.cppm
+        src/modules/webdriverclient.bidi.threading.cppm
+        src/modules/webdriverclient.bidi.script.eval.cppm
+        src/modules/webdriverclient.bidi.script.extraction.cppm
+        src/modules/webdriverclient.bidi.script.function_wrapper.cppm
+        src/modules/webdriverclient.bidi.script.marshalling.cppm
+        src/modules/webdriverclient.bidi.commands.cppm
+        src/modules/webdriverclient.bidi.commands.browsing_context.cppm
+        src/modules/webdriverclient.bidi.commands.log.cppm
+        src/modules/webdriverclient.bidi.commands.network.cppm
+        src/modules/webdriverclient.bidi.commands.script.cppm
+        src/modules/webdriverclient.bidi.commands.session.cppm
+        src/modules/webdriverclient.bidi.commands.util.cppm
+        src/modules/webdriverclient.bidi.types.cppm
+        src/modules/webdriverclient.bidi.types.browser.cppm
+        src/modules/webdriverclient.bidi.types.browsing_context.cppm
+        src/modules/webdriverclient.bidi.types.core.cppm
+        src/modules/webdriverclient.bidi.types.log.cppm
+        src/modules/webdriverclient.bidi.types.network.cppm
+        src/modules/webdriverclient.bidi.types.script.cppm
+        src/modules/webdriverclient.bidi.types.session.cppm
+        src/modules/webdriverclient.bidi.types.storage.cppm
+        src/modules/webdriverclient.classic.cppm
+        src/modules/webdriverclient.thread_pool.cppm
+        src/modules/webdriverclient.http.curl.cppm
+        src/modules/webdriverclient.deps.boost.cppm
+        src/modules/webdriverclient.logging.cppm
 )
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # Boost's template instantiations need declarations that Clang omits
+    # from reduced BMIs. Keep the option in the installed module metadata.
+    target_compile_options(webdriverclientcpp PRIVATE -fno-modules-reduced-bmi)
+endif()
+
+# Configure library
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(webdriverclientcpp PUBLIC _FILE_OFFSET_BITS=64)
+endif()
+target_compile_features(webdriverclientcpp PUBLIC cxx_std_${CMAKE_CXX_STANDARD})
 # Link dependencies
 # (inserindo SYSTEM include dirs para reduzir warnings de terceiros)
 foreach(_dep IN LISTS WEBDRIVER_REQUIRED_LIBS WEBDRIVER_OPTIONAL_LIBS)
@@ -330,12 +392,6 @@ foreach(_dep IN LISTS WEBDRIVER_REQUIRED_LIBS WEBDRIVER_OPTIONAL_LIBS)
         endif()
     endif()
 endforeach()
-
-# Mantém includes do próprio projeto
-target_include_directories(webdriverclientcpp
-    PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
 
 # Link dependencies
 target_link_libraries(webdriverclientcpp
@@ -416,18 +472,21 @@ if(WEBDRIVER_STANDALONE_BUILD)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        FILE_SET webdriver_modules DESTINATION ${CMAKE_INSTALL_DATADIR}/WebDriverClient/modules
     )
 
-    # Install headers
-    install(DIRECTORY include/
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h"
-    )
+    if(WEBDRIVER_BUNDLED_STD)
+        install(FILES cmake/std.cppm "${CMAKE_CXX_STDLIB_MODULES_JSON}"
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/WebDriverClient/std_modules)
+        install(FILES cmake/licenses/COPYING3 cmake/licenses/COPYING.RUNTIME
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/WebDriverClient/licenses)
+    endif()
 
     # Install CMake config files
     install(EXPORT WebDriverClientTargets
         FILE WebDriverClientTargets.cmake
         NAMESPACE WebDriverClient::
+        CXX_MODULES_DIRECTORY CxxModules
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/WebDriverClient
     )
 

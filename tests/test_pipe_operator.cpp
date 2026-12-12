@@ -1,4 +1,4 @@
-#include "asyncx.hpp"
+import webdriverclient.asyncx;
 #include <atomic>
 #include <gtest/gtest.h>
 

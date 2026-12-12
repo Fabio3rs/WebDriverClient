@@ -1,5 +1,6 @@
-#include "bidi/metrics.hpp"
 #include <gtest/gtest.h>
+
+import webdriverclient;
 
 using namespace bidi::metrics;
 

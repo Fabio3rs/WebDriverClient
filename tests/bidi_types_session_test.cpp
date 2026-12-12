@@ -1,6 +1,6 @@
 // tests/bidi_types_session_test.cpp - Unit tests for session types
-#include "bidi/types/session.hpp"
-#include <boost/json.hpp>
+import webdriverclient.bidi.types.session;
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 
 using namespace bidi::types::session;

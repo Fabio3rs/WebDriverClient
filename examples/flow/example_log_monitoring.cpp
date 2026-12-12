@@ -1,12 +1,11 @@
-#include "asyncx.hpp"
-#include "bidi/automation_session.hpp"
-#include "bidi/ids.hpp"
-#include "bidi/logging.hpp"
-#include "bidi/types/log.hpp"
+import webdriverclient.asyncx;
+import webdriverclient.bidi.automation_session;
+import webdriverclient.bidi.ids;
+import webdriverclient.logging;
+import webdriverclient.bidi.types.log;
 
 #include <atomic>
-#include <boost/asio/awaitable.hpp>
-#include <boost/json/value_to.hpp>
+import webdriverclient.deps.boost;
 #include <chrono>
 #include <format>
 #include <type_traits>

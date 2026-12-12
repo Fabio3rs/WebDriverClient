@@ -1,14 +1,14 @@
-#include "bidi/automation_session.hpp"
-#include "bidi/automation_session_builder.hpp"
-#include "bidi/user_prompt_handler.hpp"
+import webdriverclient.bidi.automation_session;
+import webdriverclient.bidi.automation_session_builder;
+import webdriverclient.bidi.user_prompt_handler;
 #include "test_http_server.hpp"
 #include <algorithm>
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/detached.hpp>
+import webdriverclient.deps.boost;
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <gtest/gtest.h>
+import webdriverclient.logging;
 #include <limits>
 #include <stdexcept>
 
@@ -58,7 +58,7 @@ TEST(AutomationSessionIntegration, TypedScriptsPreserveNumbersAndExceptions) {
             auto failing = session.evaluate_as<void>(
                 "(function failHere() { throw new Error('fixture failure'); "
                 "})()");
-            co_await failing(boost::asio::use_awaitable);
+            co_await failing(boost::asio::use_awaitable_t<>{});
             ADD_FAILURE() << "Expected the JavaScript exception";
         } catch (const script::ScriptEvaluateException &error) {
             EXPECT_NE(error.details().text.find("fixture failure"),
@@ -567,7 +567,7 @@ TEST(AutomationSessionIntegration, WorkflowExceptionDoesNotLeakPendings) {
 
         co_await asyncx::net::steady_timer(session.get_io_context(),
                                            std::chrono::milliseconds(100))
-            .async_wait(asyncx::net::use_awaitable);
+            .async_wait(asyncx::net::use_awaitable_t<>{});
 
         // Immediately throw to simulate workflow failure
         throw std::runtime_error("simulated workflow failure");

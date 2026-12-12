@@ -1,6 +1,6 @@
 // tests/bidi_types_script_test.cpp - Unit tests for script types
-#include "bidi/types/script.hpp"
-#include <boost/json.hpp>
+import webdriverclient.bidi.types.script;
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 #include <variant>
 

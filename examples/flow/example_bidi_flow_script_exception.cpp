@@ -1,8 +1,8 @@
-#include "bidi/automation_session.hpp"
-#include "bidi/logging.hpp"
-#include "bidi/script_eval.hpp"
+import webdriverclient.bidi.automation_session;
+import webdriverclient.logging;
+import webdriverclient.bidi.script.eval;
 
-#include <boost/asio/awaitable.hpp>
+import webdriverclient.deps.boost;
 #include <format>
 
 namespace asio = boost::asio;

@@ -1,12 +1,9 @@
-#include "bidi/client.hpp"
-#include "bidi/connection_builder.hpp"
-#include "bidi/guards.hpp"
-#include "bidi/logging.hpp"
+import webdriverclient.bidi.client;
+import webdriverclient.bidi.connection_builder;
+import webdriverclient.bidi.guards;
+import webdriverclient.logging;
 
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/use_future.hpp>
-#include <boost/json/serialize.hpp>
+import webdriverclient.deps.boost;
 #include <format>
 #include <future>
 
@@ -41,7 +38,7 @@ auto main() -> int {
         asio::io_context io_context;
         auto result = asio::co_spawn(
             io_context, run_flow(io_context, std::move(websocket_url)),
-            asio::use_future);
+            asio::use_future_t<>{});
         io_context.run();
         (void)session_guard;
         return result.get();

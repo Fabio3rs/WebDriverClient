@@ -1,4 +1,4 @@
-#include "asyncx.hpp"
+import webdriverclient.asyncx;
 #include <atomic>
 #include <gtest/gtest.h>
 #include <iostream>
@@ -48,7 +48,7 @@ TEST(AsyncxCancel, RaceCancelsLosers) {
         [composed]() -> boost::asio::awaitable<int> {
             co_return co_await asyncx::as_awaitable(composed);
         },
-        boost::asio::use_future);
+        boost::asio::use_future_t<>{});
 
     auto res = fut.get();
     EXPECT_EQ(res, 42);
@@ -71,7 +71,7 @@ TEST(AsyncxCancel, TimeoutCancelsOperation) {
         [timed]() -> boost::asio::awaitable<int> {
             co_return co_await asyncx::as_awaitable(timed);
         },
-        boost::asio::use_future);
+        boost::asio::use_future_t<>{});
 
     // The operation should time out; we expect an exception or error handling
     EXPECT_ANY_THROW({
@@ -106,7 +106,7 @@ TEST(AsyncxCancel, AllCancelsRemainingOnFailure) {
         [composed]() -> boost::asio::awaitable<std::vector<int>> {
             co_return co_await asyncx::as_awaitable(composed);
         },
-        boost::asio::use_future);
+        boost::asio::use_future_t<>{});
 
     try {
         auto r = fut.get();
@@ -137,7 +137,7 @@ TEST(AsyncxCancel, RaceExternalCancelPropagates) {
         [composed]() -> boost::asio::awaitable<int> {
             co_return co_await asyncx::as_awaitable(composed);
         },
-        boost::asio::use_future);
+        boost::asio::use_future_t<>{});
 
     // give them some time to start
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -173,7 +173,7 @@ TEST(AsyncxCancel, AllCompletesSuccessfully) {
         [composed]() -> boost::asio::awaitable<std::vector<int>> {
             co_return co_await asyncx::as_awaitable(composed);
         },
-        boost::asio::use_future);
+        boost::asio::use_future_t<>{});
 
     auto r = fut.get();
     EXPECT_EQ(r.size(), 2U);

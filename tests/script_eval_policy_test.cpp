@@ -1,8 +1,9 @@
 // tests/script_eval_policy_test.cpp - Tests for policy application
 // script_eval (casos A-G)
-#include "bidi/core.hpp"
-#include "bidi/script_eval.hpp"
+import webdriverclient.bidi.core;
+import webdriverclient.bidi.script.eval;
 #include <gtest/gtest.h>
+#include <string_view>
 
 using namespace bidi::script;
 using bidi::core::ParsedResponse;
@@ -119,7 +120,7 @@ TEST(ScriptEvalPolicyTest, ProtocolErrorBypassesScriptPolicy) {
     // null)
     EXPECT_TRUE(applied1.outcome.result.is_null())
         << "kind=" << static_cast<int>(applied1.outcome.result.kind())
-        << ", str=" << to_string(applied1.outcome.result.kind());
+        << ", str=" << std::string_view(to_string(applied1.outcome.result.kind()));
 }
 
 // Caso F: return_outcome + type==exception sem exceptionDetails

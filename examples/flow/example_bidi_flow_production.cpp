@@ -1,10 +1,10 @@
-#include "bidi/automation_session.hpp"
-#include "bidi/automation_session_builder.hpp"
-#include "bidi/commands/browsing_context.hpp"
-#include "bidi/logging.hpp"
-#include "bidi/script_eval.hpp"
+import webdriverclient.bidi.automation_session;
+import webdriverclient.bidi.automation_session_builder;
+import webdriverclient.bidi.commands.browsing_context;
+import webdriverclient.logging;
+import webdriverclient.bidi.script.eval;
 
-#include <boost/asio/awaitable.hpp>
+import webdriverclient.deps.boost;
 #include <chrono>
 #include <format>
 #include <iostream>

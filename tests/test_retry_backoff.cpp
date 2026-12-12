@@ -1,5 +1,5 @@
-#include "asyncx.hpp"
-#include "retry_backoff.hpp"
+import webdriverclient.asyncx;
+import webdriverclient.bidi.resilience;
 #include <atomic>
 #include <gtest/gtest.h>
 #include <thread>
@@ -111,7 +111,7 @@ TEST(RetryBackoff, SucceedsAfterRetries) {
             // debug: std::cerr << "[TEST] composed returned" << '\n';
             co_return;
         },
-        boost::asio::use_future);
+        boost::asio::use_future_t<>{});
 
     fut.get();
     EXPECT_GE(counter->load(), kExpectedMinAttemptsAfterSuccess);
@@ -145,7 +145,7 @@ TEST(RetryBackoff, CancelsDuringWait) {
             // debug: std::cerr << "[TEST] composed returned (cancel)" << '\n';
             co_return;
         },
-        boost::asio::use_future);
+        boost::asio::use_future_t<>{});
 
     // wait a bit for first attempt to start and schedule retry
     std::this_thread::sleep_for(kCancelWait);
@@ -195,7 +195,7 @@ TEST(RetryBackoff, OnRetryHookCalled) {
             // debug: std::cerr << "[TEST] composed returned (hook)" << '\n';
             co_return;
         },
-        boost::asio::use_future);
+        boost::asio::use_future_t<>{});
 
     fut.get();
     EXPECT_GT(hook_calls.load(), 0);
@@ -218,7 +218,7 @@ TEST(RetryBackoff, DiscardedAndPreCancelledTasksDoNotStart) {
     auto stopped =
         bidi::retry_with_backoff<void>(make_attempt, io.get_executor());
     stopped.request_stop();
-    auto result = stopped(net::use_future);
+    auto result = stopped(net::use_future_t<>{});
     io.run();
     EXPECT_THROW(result.get(), boost::system::system_error);
     EXPECT_EQ(attempts, 0);

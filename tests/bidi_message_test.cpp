@@ -1,6 +1,6 @@
-#include "bidi/commands.hpp"
-#include "bidi/core.hpp"
-#include "bidi_methods.hpp"
+import webdriverclient.bidi.commands;
+import webdriverclient.bidi.core;
+import webdriverclient.bidi.ids;
 #include <gtest/gtest.h>
 
 using namespace bidi::core;

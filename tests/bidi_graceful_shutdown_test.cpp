@@ -1,12 +1,10 @@
 // Unit tests for graceful shutdown behavior of ClientGuard / BiDi session
 #include <gtest/gtest.h>
 
-#include "bidi/core.hpp"
-#include "bidi/guards.hpp"
+import webdriverclient.bidi.core;
+import webdriverclient.bidi.guards;
 #include "test_http_server.hpp"
-#if __has_include(<bidi/client.hpp>)
-#include <bidi/client.hpp>
-#endif
+import webdriverclient.bidi.client;
 
 using namespace std::chrono_literals;
 
@@ -65,16 +63,12 @@ TEST(BiDiGracefulShutdown, CleanupCompletesWhenHandlerThrows) {
     // real bidi::Client requires more wiring, the test falls back to verifying
     // that cleanup_graceful() returns quickly when the session is null.
 
-#if __has_include(<bidi/client.hpp>)
     // For a lightweight unit test we avoid constructing a full Client (which
     // requires a BiDi session). Instead pass a null client to ClientGuard to
     // verify that cleanup_graceful() handles the null-client path safely.
     std::shared_ptr<bidi::Client> client = nullptr;
     bidi::ClientGuard guard(client);
     ASSERT_NO_THROW(guard.cleanup_graceful(500ms));
-#else
-    GTEST_SKIP() << "bidi::Client / ClientGuard not available in this build";
-#endif
 
     // After cleanup, guard destructor should be safe and client should be
     // reset/disconnected (best-effort checks if API exposes state).

@@ -1,8 +1,7 @@
-#include "bidi/client.hpp"
-#include "bidi/core.hpp"
+import webdriverclient.bidi.client;
+import webdriverclient.bidi.core;
 
-#include <boost/asio/co_spawn.hpp>
-#include <boost/asio/use_awaitable.hpp>
+import webdriverclient.deps.boost;
 #include <gtest/gtest.h>
 
 #include <array>
@@ -26,16 +25,16 @@ auto loopback_url(const tcp::acceptor &acceptor) -> std::string {
 auto receive_messages(tcp::acceptor &acceptor, Messages &messages)
     -> net::awaitable<void> {
     ws::stream<tcp::socket> peer(
-        co_await acceptor.async_accept(net::use_awaitable));
-    co_await peer.async_accept(net::use_awaitable);
+        co_await acceptor.async_accept(net::use_awaitable_t<>{}));
+    co_await peer.async_accept(net::use_awaitable_t<>{});
 
     beast::flat_buffer buffer;
     for (auto &message : messages) {
-        co_await peer.async_read(buffer, net::use_awaitable);
+        co_await peer.async_read(buffer, net::use_awaitable_t<>{});
         message = beast::buffers_to_string(buffer.data());
         buffer.consume(buffer.size());
     }
-    co_await peer.async_close(ws::close_code::normal, net::use_awaitable);
+    co_await peer.async_close(ws::close_code::normal, net::use_awaitable_t<>{});
 }
 
 TEST(WebSocketLoopback, DeliversQueuedMessagesInOrder) {
@@ -79,13 +78,13 @@ TEST(WebSocketLoopback, DeliversQueuedMessagesInOrder) {
 
 auto wait_for_peer_close(tcp::acceptor &acceptor) -> net::awaitable<void> {
     ws::stream<tcp::socket> peer(
-        co_await acceptor.async_accept(net::use_awaitable));
-    co_await peer.async_accept(net::use_awaitable);
+        co_await acceptor.async_accept(net::use_awaitable_t<>{}));
+    co_await peer.async_accept(net::use_awaitable_t<>{});
 
     beast::flat_buffer buffer;
     Error ec;
     co_await peer.async_read(buffer,
-                             net::redirect_error(net::use_awaitable, ec));
+                             net::redirect_error(net::use_awaitable_t<>{}, ec));
     EXPECT_EQ(ec, ws::error::closed);
 }
 
@@ -128,10 +127,10 @@ TEST(WebSocketLoopback, ConcurrentCloseCompletesDuringRead) {
 
 auto reply_to_session_command(tcp::acceptor &acceptor) -> net::awaitable<void> {
     ws::stream<tcp::socket> peer(
-        co_await acceptor.async_accept(net::use_awaitable));
-    co_await peer.async_accept(net::use_awaitable);
+        co_await acceptor.async_accept(net::use_awaitable_t<>{}));
+    co_await peer.async_accept(net::use_awaitable_t<>{});
     beast::flat_buffer buffer;
-    co_await peer.async_read(buffer, net::use_awaitable);
+    co_await peer.async_read(buffer, net::use_awaitable_t<>{});
     const auto command =
         boost::json::parse(beast::buffers_to_string(buffer.data()));
     EXPECT_EQ(command.at("method"), "test.owner");
@@ -139,11 +138,11 @@ auto reply_to_session_command(tcp::acceptor &acceptor) -> net::awaitable<void> {
         boost::json::object{{"type", "success"},
                             {"id", command.at("id")},
                             {"result", boost::json::object{{"owner", true}}}});
-    co_await peer.async_write(net::buffer(reply), net::use_awaitable);
+    co_await peer.async_write(net::buffer(reply), net::use_awaitable_t<>{});
     buffer.consume(buffer.size());
     Error ec;
     co_await peer.async_read(buffer,
-                             net::redirect_error(net::use_awaitable, ec));
+                             net::redirect_error(net::use_awaitable_t<>{}, ec));
     EXPECT_EQ(ec, ws::error::closed);
 }
 
@@ -214,13 +213,13 @@ TEST(WebSocketLoopback, RejectedSessionCannotReplaceOrCloseTheTransportOwner) {
 
 auto hold_peer(tcp::acceptor &acceptor, net::steady_timer &hold)
     -> net::awaitable<void> {
-    auto socket = co_await acceptor.async_accept(net::use_awaitable);
+    auto socket = co_await acceptor.async_accept(net::use_awaitable_t<>{});
     socket.set_option(net::socket_base::receive_buffer_size(4096));
     ws::stream<tcp::socket> peer(std::move(socket));
-    co_await peer.async_accept(net::use_awaitable);
+    co_await peer.async_accept(net::use_awaitable_t<>{});
 
     Error ec;
-    co_await hold.async_wait(net::redirect_error(net::use_awaitable, ec));
+    co_await hold.async_wait(net::redirect_error(net::use_awaitable_t<>{}, ec));
 }
 
 TEST(WebSocketLoopback, CloseDeadlineCompletesActiveAndQueuedWrites) {
@@ -271,23 +270,23 @@ auto receive_commands_after_write(tcp::acceptor &acceptor,
                                   std::vector<std::string> &methods)
     -> net::awaitable<void> {
     ws::stream<tcp::socket> peer(
-        co_await acceptor.async_accept(net::use_awaitable));
+        co_await acceptor.async_accept(net::use_awaitable_t<>{}));
     peer.read_message_max(32 * 1024 * 1024);
-    co_await peer.async_accept(net::use_awaitable);
+    co_await peer.async_accept(net::use_awaitable_t<>{});
     co_await release();
 
     beast::flat_buffer buffer;
-    EXPECT_EQ(co_await peer.async_read(buffer, net::use_awaitable),
+    EXPECT_EQ(co_await peer.async_read(buffer, net::use_awaitable_t<>{}),
               16U * 1024U * 1024U);
     buffer.consume(buffer.size());
     do {
-        co_await peer.async_read(buffer, net::use_awaitable);
+        co_await peer.async_read(buffer, net::use_awaitable_t<>{});
         auto command =
             boost::json::parse(beast::buffers_to_string(buffer.data()));
         buffer.consume(buffer.size());
         methods.emplace_back(command.at("method").as_string());
     } while (methods.back() != "test.afterQueue");
-    co_await peer.async_close(ws::close_code::normal, net::use_awaitable);
+    co_await peer.async_close(ws::close_code::normal, net::use_awaitable_t<>{});
 }
 
 TEST(WebSocketLoopback, DropsCommandsThatEndBeforeTheirWriteStarts) {
@@ -373,13 +372,13 @@ TEST(WebSocketLoopback, OwnerDestructionClosesWithReadPending) {
 
 auto send_fragments(tcp::acceptor &acceptor) -> net::awaitable<void> {
     ws::stream<tcp::socket> peer(
-        co_await acceptor.async_accept(net::use_awaitable));
-    co_await peer.async_accept(net::use_awaitable);
+        co_await acceptor.async_accept(net::use_awaitable_t<>{}));
+    co_await peer.async_accept(net::use_awaitable_t<>{});
 
     for (auto message :
          {std::string_view("fragment"), std::string_view("ed")}) {
         co_await peer.async_write_some(message == "ed", net::buffer(message),
-                                       net::use_awaitable);
+                                       net::use_awaitable_t<>{});
     }
 
     std::string chunk(1024 * 1024, 'x');
@@ -387,12 +386,12 @@ auto send_fragments(tcp::acceptor &acceptor) -> net::awaitable<void> {
     for (int fragment = 0; fragment < 11 && !ec; ++fragment) {
         co_await peer.async_write_some(
             fragment == 10, net::buffer(chunk),
-            net::redirect_error(net::use_awaitable, ec));
+            net::redirect_error(net::use_awaitable_t<>{}, ec));
     }
     if (!ec) {
         beast::flat_buffer buffer;
-        co_await peer.async_read(buffer,
-                                 net::redirect_error(net::use_awaitable, ec));
+        co_await peer.async_read(
+            buffer, net::redirect_error(net::use_awaitable_t<>{}, ec));
         EXPECT_TRUE(ec == ws::error::closed || ec == net::error::broken_pipe ||
                     ec == net::error::connection_reset)
             << ec.message();
@@ -433,18 +432,18 @@ TEST(WebSocketLoopback, DeliversFragmentedMessageAndRejectsOversizeAssembly) {
 auto stop_context_at_close_frame(tcp::acceptor &acceptor, net::io_context &ioc,
                                  bool &received_close) -> net::awaitable<void> {
     ws::stream<tcp::socket> peer(
-        co_await acceptor.async_accept(net::use_awaitable));
+        co_await acceptor.async_accept(net::use_awaitable_t<>{}));
     peer.control_callback([&](ws::frame_type type, beast::string_view) {
         if (type == ws::frame_type::close) {
             received_close = true;
             ioc.stop();
         }
     });
-    co_await peer.async_accept(net::use_awaitable);
+    co_await peer.async_accept(net::use_awaitable_t<>{});
     beast::flat_buffer buffer;
     Error ec;
     co_await peer.async_read(buffer,
-                             net::redirect_error(net::use_awaitable, ec));
+                             net::redirect_error(net::use_awaitable_t<>{}, ec));
 }
 
 TEST(WebSocketLoopback, ExecutorDestructionReleasesInterruptedHandshake) {
@@ -457,7 +456,7 @@ TEST(WebSocketLoopback, ExecutorDestructionReleasesInterruptedHandshake) {
 
     net::co_spawn(ioc,
                   stop_context_at_close_frame(acceptor, ioc, received_close),
-                  net::detached);
+                  net::detached_t{});
     client.async_connect(loopback_url(acceptor), [&](Error ec) {
         ASSERT_FALSE(ec) << ec.message();
         client.async_close([&](Error) { close_completed = true; });
@@ -470,17 +469,17 @@ TEST(WebSocketLoopback, ExecutorDestructionReleasesInterruptedHandshake) {
 
 auto stall_upgrade(tcp::acceptor &acceptor, std::function<void()> cancel,
                    bool &peer_closed) -> net::awaitable<void> {
-    auto socket = co_await acceptor.async_accept(net::use_awaitable);
+    auto socket = co_await acceptor.async_accept(net::use_awaitable_t<>{});
     beast::flat_buffer buffer;
     beast::http::request<beast::http::empty_body> handshake;
     co_await beast::http::async_read(socket, buffer, handshake,
-                                     net::use_awaitable);
+                                     net::use_awaitable_t<>{});
     EXPECT_TRUE(ws::is_upgrade(handshake));
     cancel();
     std::array<char, 1> unused{};
     Error ec;
     co_await socket.async_read_some(
-        net::buffer(unused), net::redirect_error(net::use_awaitable, ec));
+        net::buffer(unused), net::redirect_error(net::use_awaitable_t<>{}, ec));
     peer_closed = ec == net::error::eof || ec == net::error::connection_reset;
 }
 
@@ -615,7 +614,7 @@ TEST(WebSocketLoopback,
                           io.stop();
                       },
                       peer_closed),
-                  net::detached);
+                  net::detached_t{});
     auto connection = Client::connect(io, loopback_url(acceptor));
     auto future = connection.as_boost_future();
     io.run_for(2s);

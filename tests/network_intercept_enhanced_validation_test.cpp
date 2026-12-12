@@ -1,15 +1,16 @@
-#include "asyncx.hpp"
+import webdriverclient.asyncx;
 #include "network_intercept_validation_helpers.hpp"
 #include "test_http_server.hpp"
 #include <atomic>
-#include <bidi/automation_session.hpp>
-#include <bidi/commands.hpp>
-#include <bidi/guards.hpp>
-#include <bidi/network_intercept_handler.hpp>
-#include <bidi/types/network.hpp>
-#include <boost/asio.hpp>
+import webdriverclient.bidi.automation_session;
+import webdriverclient.bidi.commands;
+import webdriverclient.bidi.guards;
+import webdriverclient.bidi.network_intercept_handler;
+import webdriverclient.bidi.types.network;
+import webdriverclient.deps.boost;
 #include <chrono>
 #include <gtest/gtest.h>
+import webdriverclient.logging;
 
 using namespace std::chrono_literals;
 namespace asio = boost::asio;
@@ -100,7 +101,7 @@ TEST_F(NetworkInterceptEnhancedTest, ProvideCustomResponseValidated) {
             co_await asio::steady_timer(
                 asio::get_associated_executor(*client_ptr->get_executor()),
                 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
         if (!response_intercepted.load()) {
             throw std::runtime_error("Response intercept não ocorreu");
@@ -221,7 +222,7 @@ TEST_F(NetworkInterceptEnhancedTest, FailRequestValidated) {
 
         // Wait a bit for context to stabilize
         co_await asio::steady_timer(io_context, 200ms)
-            .async_wait(asio::use_awaitable);
+            .async_wait(asio::use_awaitable_t<>{});
 
         // ✓ Test 1: Make fetch via JavaScript in new context and verify
         // that it fails
@@ -257,7 +258,7 @@ TEST_F(NetworkInterceptEnhancedTest, FailRequestValidated) {
         co_return;
     };
 
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());
@@ -321,7 +322,7 @@ TEST_F(NetworkInterceptEnhancedTest, ContinueRequestModificationsValidated) {
 
         for (int i = 0; i < 20 && !request_intercepted.load(); ++i) {
             co_await asio::steady_timer(io_context, 100ms)
-                .async_wait(asio::use_awaitable);
+                .async_wait(asio::use_awaitable_t<>{});
         }
 
         // ========== VALIDATE: Verify that modifications reached server
@@ -339,7 +340,7 @@ TEST_F(NetworkInterceptEnhancedTest, ContinueRequestModificationsValidated) {
         co_return;
     };
 
-    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future);
+    auto fut = asio::co_spawn(io_context, run_test(), asio::use_future_t<>{});
     io_context.run();
     fut.get();
     ASSERT_TRUE(finished.load());
