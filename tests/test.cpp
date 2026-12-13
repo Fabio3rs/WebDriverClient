@@ -1,4 +1,4 @@
-#include "WebDriverClient.hpp"
+import webdriverclient.classic;
 #include <gtest/gtest.h>
 #include <stdexcept>
 

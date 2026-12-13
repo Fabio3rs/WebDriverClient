@@ -1,0 +1,24 @@
+export module webdriverclient;
+
+export import webdriverclient.metrics;
+export import webdriverclient.classic;
+export import webdriverclient.asyncx;
+export import webdriverclient.bidi.resilience;
+export import webdriverclient.bidi.types;
+export import webdriverclient.bidi.ids;
+export import webdriverclient.bidi.commands;
+export import webdriverclient.bidi.script.eval;
+export import webdriverclient.bidi.script.extraction;
+export import webdriverclient.bidi.script.function_wrapper;
+export import webdriverclient.bidi.script.marshalling;
+export import webdriverclient.bidi.core;
+export import webdriverclient.bidi.session_threaded;
+export import webdriverclient.bidi.io_context_runner;
+export import webdriverclient.thread_pool;
+export import webdriverclient.bidi.connection_builder;
+export import webdriverclient.bidi.network_intercept_handler;
+export import webdriverclient.bidi.user_prompt_handler;
+export import webdriverclient.bidi.automation_session_builder;
+export import webdriverclient.strings;
+export import webdriverclient.pool_vec;
+export import webdriverclient.bidi.subscriptions;

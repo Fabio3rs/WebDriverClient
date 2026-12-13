@@ -1,72 +1,103 @@
-name: Test, Build and Test - MAIN
+name: Build and test
 
-on: 
+on:
   push:
-    branches:
-      - main
+    branches: [main, dev_bidi]
+  pull_request:
+    branches: [main, dev_bidi]
 
 jobs:
-  Testing_Code_Quality: 
-    runs-on: ubuntu-latest
+  build-and-test:
+    name: Build and test (${{ matrix.compiler }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc-15
+            cc: gcc-15
+            cxx: g++-15
+          - compiler: clang-23
+            cc: clang
+            cxx: clang++
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
     steps:
-      # Checkout
-      - name: Checkout
-        uses: actions/checkout@v2
+      - uses: actions/checkout@v7
         with:
           submodules: true
 
-      #instalando dependencias das libraries
-      - name: Installing Dependencies
+      - name: Install dependencies
         run: |
-          sudo apt-get update && sudo apt-get install build-essential
-          sudo apt install cmake -y
-          sudo apt install clang-18 clang-tidy-18 clang-format ninja-build -y
-          sudo apt-get update && sudo apt-get install libcurl4 libcurl4-openssl-dev libpoco-dev -y
-          sudo apt install libgtest-dev googletest -y
-          sudo apt install python3-pip chromium-chromedriver -y
+          sudo apt-get update
+          sudo apt-get install -y gcc-15 g++-15 ninja-build python3-venv zstd libcurl4-openssl-dev \
+            libboost-thread-dev libboost-json-dev libboost-url-dev \
+            libboost-coroutine-dev libgtest-dev nlohmann-json3-dev
 
-      - name: Download nlohmann/json
+      - name: Install CMake 4.5
         run: |
-          mkdir -p include/nlohmann
-          curl -L https://github.com/nlohmann/json/releases/latest/download/json.hpp -o include/nlohmann/json.hpp
+          python3 -m venv "$RUNNER_TEMP/cmake"
+          "$RUNNER_TEMP/cmake/bin/python" -m pip install cmake==4.5.1
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
 
-      - name: Setup cmake
-        uses: jwlawson/actions-setup-cmake@v1.8
+      - name: Install Clang and the C++ module dependency scanner
+        if: matrix.compiler == 'clang-23'
+        uses: Fabio3rs/llvmup@f1abc2f08126d7b6bdefe854328ba17ac93f5043 # v0.9.4
         with:
-          cmake-version: '3.16.x'
+          version: llvmorg-23.1.2
+          # The minimal profile also installs LLD, which requires ICU 70 on Linux.
+          profile: custom
+          components: clang,clang-scan-deps
 
-      - name: Mkdir build
-        run: |
-          mkdir -p build
+      - name: Verify the LLVM module scanner
+        if: matrix.compiler == 'clang-23'
+        run: '"$LLVMUP_ACTIVE_PATH/bin/clang-scan-deps" --version'
 
-      - name: Start python webserver on test
+      - name: Record versions
         run: |
-          pushd tests/html
-          python3 -m http.server 8080 &
-          popd
+          "$CXX" --version
+          cmake --version
+          dpkg-query -W libboost-json-dev libboost-url-dev libcurl4-openssl-dev nlohmann-json3-dev
+          google-chrome --version
+          "$CHROMEWEBDRIVER/chromedriver" --version
 
-      - name: Start chrome driver
+      - name: Build
         run: |
-          chromedriver --port=9515 &
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DWEBDRIVER_ENABLE_WARNINGS_AS_ERRORS=OFF
+          cmake --build build --parallel 2
 
-      - name: Build project
-        run: |
-          export CC=$(which clang-18)
-          export CXX=$(which clang++-18)
-          export CURRENT_SOURCE_DIR=$(pwd)
-          mkdir -p build && cd build
-          export CURRENT_BUILD_DIR=$(pwd)
-          cmake .. -G Ninja
-          cmake --build . --config Debug --target all -j $(nproc) --
+      - name: List discovered tests
+        run: ctest --test-dir build --show-only=json-v1 > build/test-inventory.json
 
-      - name: Test project
+      - name: Run tests without a browser
         run: |
-          export CC=$(which clang-18)
-          export CXX=$(which clang++-18)
-          cd build
-          ctest -j 20 -C Debug -T test --output-on-failure
+          ctest --test-dir build -L '^unit$' --no-tests=error \
+            --output-on-failure --output-junit unit-tests.xml
 
-      - name: Finish servers
+      - name: Run browser tests
+        if: ${{ !cancelled() && hashFiles('build/test-inventory.json') != '' }}
         run: |
-          killall python3
-          killall chromedriver
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory tests/html &
+          fixture_pid=$!
+          "$CHROMEWEBDRIVER/chromedriver" --port=9515 > build/chromedriver.log 2>&1 &
+          driver_pid=$!
+          trap 'kill "$fixture_pid" "$driver_pid" 2>/dev/null || true; wait || true' EXIT
+          curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            http://127.0.0.1:8080/ > /dev/null
+          curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            http://127.0.0.1:9515/status
+          ctest --test-dir build -L '^browser$' --no-tests=error \
+            --output-on-failure --output-junit browser-tests.xml
+
+      - name: Upload test evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.compiler }}
+          path: |
+            build/test-inventory.json
+            build/*-tests.xml
+            build/chromedriver.log
