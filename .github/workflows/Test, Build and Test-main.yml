@@ -32,7 +32,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-15 g++-15 ninja-build python3-venv libcurl4-openssl-dev \
+          sudo apt-get install -y gcc-15 g++-15 ninja-build python3-venv zstd libcurl4-openssl-dev \
             libboost-thread-dev libboost-json-dev libboost-url-dev \
             libboost-coroutine-dev libgtest-dev nlohmann-json3-dev
 
@@ -44,7 +44,7 @@ jobs:
 
       - name: Install Clang and the C++ module dependency scanner
         if: matrix.compiler == 'clang-23'
-        uses: Fabio3rs/llvmup@main
+        uses: Fabio3rs/llvmup@d440ce991cb5bee3ffcd815e6a1b6297ceeb3931 # v0.9.3
         with:
           version: llvmorg-23.1.2
           profile: minimal
