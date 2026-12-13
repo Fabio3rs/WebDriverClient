@@ -8,22 +8,47 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-24.04
+    name: Build and test (${{ matrix.compiler }})
+    runs-on: ubuntu-26.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc-15
+            cc: gcc-15
+            cxx: g++-15
+          - compiler: clang-23
+            cc: clang
+            cxx: clang++
     env:
-      CC: gcc-14
-      CXX: g++-14
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-14 g++-14 ninja-build libcurl4-openssl-dev \
-            libboost-system-dev libboost-thread-dev libboost-json-dev libboost-url-dev \
+          sudo apt-get install -y gcc-15 g++-15 ninja-build python3-venv libcurl4-openssl-dev \
+            libboost-thread-dev libboost-json-dev libboost-url-dev \
             libboost-coroutine-dev libgtest-dev nlohmann-json3-dev
+
+      - name: Install CMake 4.5
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cmake"
+          "$RUNNER_TEMP/cmake/bin/python" -m pip install cmake==4.5.1
+          echo "$RUNNER_TEMP/cmake/bin" >> "$GITHUB_PATH"
+
+      - name: Install Clang and the C++ module dependency scanner
+        if: matrix.compiler == 'clang-23'
+        uses: Fabio3rs/llvmup@main
+        with:
+          version: llvmorg-23.1.2
+          profile: minimal
+          components: clang-scan-deps
 
       - name: Record versions
         run: |
@@ -35,7 +60,6 @@ jobs:
 
       - name: Build
         run: |
-          # GCC 14 reports null dereferences in inlined Boost.Asio Release code.
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DWEBDRIVER_ENABLE_WARNINGS_AS_ERRORS=OFF
           cmake --build build --parallel 2
@@ -65,9 +89,9 @@ jobs:
 
       - name: Upload test evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: test-results
+          name: test-results-${{ matrix.compiler }}
           path: |
             build/test-inventory.json
             build/*-tests.xml

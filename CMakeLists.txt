@@ -61,7 +61,8 @@ endif()
 # =============================================================================
 set(WEBDRIVER_REQUIRED_LIBS)
 set(WEBDRIVER_OPTIONAL_LIBS)
-set(WEBDRIVER_BOOST_COMPONENTS system thread json url)
+# Boost.System is header-only and no longer ships a separate library since 1.89.
+set(WEBDRIVER_BOOST_COMPONENTS thread json url)
 
 
 # Conan setup (optional)
@@ -111,7 +112,7 @@ if(NOT WEBDRIVER_USE_CONAN)
         find_package(Boost COMPONENTS ${WEBDRIVER_BOOST_COMPONENTS} QUIET)
         if(Boost_FOUND)
             list(APPEND WEBDRIVER_OPTIONAL_LIBS
-                Boost::system Boost::thread Boost::json Boost::url)
+                Boost::thread Boost::json Boost::url)
             # Try to find coroutine component (C++20 feature)
             find_package(Boost COMPONENTS coroutine QUIET)
             if(TARGET Boost::coroutine)
