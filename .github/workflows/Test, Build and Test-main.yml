@@ -47,8 +47,9 @@ jobs:
         uses: Fabio3rs/llvmup@d440ce991cb5bee3ffcd815e6a1b6297ceeb3931 # v0.9.3
         with:
           version: llvmorg-23.1.2
-          profile: minimal
-          components: clang-scan-deps
+          # The minimal profile also installs LLD, which requires ICU 70 on Linux.
+          profile: custom
+          components: clang,clang-scan-deps
 
       - name: Record versions
         run: |
