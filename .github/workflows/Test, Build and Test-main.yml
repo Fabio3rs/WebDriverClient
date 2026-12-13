@@ -44,12 +44,16 @@ jobs:
 
       - name: Install Clang and the C++ module dependency scanner
         if: matrix.compiler == 'clang-23'
-        uses: Fabio3rs/llvmup@d440ce991cb5bee3ffcd815e6a1b6297ceeb3931 # v0.9.3
+        uses: Fabio3rs/llvmup@f1abc2f08126d7b6bdefe854328ba17ac93f5043 # v0.9.4
         with:
           version: llvmorg-23.1.2
           # The minimal profile also installs LLD, which requires ICU 70 on Linux.
           profile: custom
           components: clang,clang-scan-deps
+
+      - name: Verify the LLVM module scanner
+        if: matrix.compiler == 'clang-23'
+        run: '"$LLVMUP_ACTIVE_PATH/bin/clang-scan-deps" --version'
 
       - name: Record versions
         run: |
